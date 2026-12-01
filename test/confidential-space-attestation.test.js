@@ -7,6 +7,7 @@ import {
   getLauncherTokenEndpoint,
   isItaAttestationMode,
   LAUNCHER_SOCKET,
+  retryLauncherCall,
 } from "../src/attestation.js";
 import {
   GCA_ISSUER,
@@ -253,4 +254,78 @@ test("getWifAccessToken routes ITA launcher tokens to attestation-verifier-ita a
 
   primeWifTokenForTests(null);
   primeLauncherClaimsForTests(null);
+});
+
+test("getWifAccessToken coalesces concurrent cold-cache callers into a single ITA launcher and STS call", async () => {
+  primeWifTokenForTests(null);
+  primeLauncherClaimsForTests(null);
+  const digest = "sha256:" + "c".repeat(64);
+  const itaClaims = baseClaims(ITA_ISSUER, {
+    aud: "https://sts.googleapis.com",
+    submods: {
+      confidential_space: { support_attributes: ["STABLE"] },
+      container: { image_digest: digest },
+      gce: { project_id: "prod-femled-couple-router", project_number: "125139120897", instance_name: "auth-broker-tee-b-cccccccccccc" },
+    },
+  });
+  const itaToken = `h.${Buffer.from(JSON.stringify(itaClaims)).toString("base64url")}.s`;
+
+  let launcherCalls = 0;
+  let stsCalls = 0;
+  const opts = {
+    existsSync: () => false,
+    requestDefaultToken: async () => {
+      launcherCalls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      return itaToken;
+    },
+    fetchImpl: async () => {
+      stsCalls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ access_token: "ya29.coalesced", expires_in: 3600 }),
+      };
+    },
+  };
+
+  const results = await Promise.all(Array.from({ length: 12 }, () => getWifAccessToken(opts)));
+  assert.deepEqual(results, Array(12).fill("ya29.coalesced"));
+  assert.equal(launcherCalls, 1);
+  assert.equal(stsCalls, 1);
+
+  primeWifTokenForTests(null);
+  primeLauncherClaimsForTests(null);
+});
+
+test("retryLauncherCall backs off on transient 429/5xx launcher errors and fails fast on 400", async () => {
+  const delays = [];
+  let attempts = 0;
+  const token = await retryLauncherCall(
+    async () => {
+      attempts += 1;
+      if (attempts < 3) {
+        throw new Error('Launcher returned 500: failed to retrieve attestation service token: HTTP request failed with status code 429, response body {"message": "Too many requests, limit exceeded."}');
+      }
+      return "jwt-ok";
+    },
+    { baseDelayMs: 100, sleepMs: async (ms) => { delays.push(ms); } },
+  );
+  assert.equal(token, "jwt-ok");
+  assert.equal(attempts, 3);
+  assert.deepEqual(delays, [100, 200]);
+
+  let badReqAttempts = 0;
+  await assert.rejects(
+    retryLauncherCall(
+      async () => {
+        badReqAttempts += 1;
+        throw new Error("Launcher returned 400: invalid nonce");
+      },
+      { baseDelayMs: 100, sleepMs: async () => {} },
+    ),
+    /Launcher returned 400/,
+  );
+  assert.equal(badReqAttempts, 1);
 });

@@ -15,12 +15,14 @@ const WIF_PROVIDER_ID_ITA = "attestation-verifier-ita";
 const ATTESTATION_TOKEN_PATH = GCA_DEFAULT_TOKEN_PATH;
 
 let wifTokenCache = null;
+let wifTokenInFlight = null;
 let cachedLauncherClaims = null;
 
 // Test-only hooks so unit tests that exercise downstream KMS/Secret-Manager/GCS
 // code paths do not need a live Confidential Space launcher. Production code
 // never calls these; the launcher token is the only token source on a real VM.
 export function primeWifTokenForTests(token, ttlMs = 60 * 60 * 1000) {
+  wifTokenInFlight = null;
   if (!token) {
     wifTokenCache = null;
     return;
@@ -81,43 +83,61 @@ export async function getWifAccessToken({
     return wifTokenCache.token;
   }
 
-  try {
-    const subjectToken = await readLauncherSubjectToken({ existsSync, readFileSync, requestDefaultToken });
-    const claims = parseJwtPayload(subjectToken);
-    cachedLauncherClaims = claims;
-    const providerId = resolveWifProviderIdForClaims(claims);
-
-    const audience = `//iam.googleapis.com/projects/${GCP_PROJECT_NUMBER}/locations/global/workloadIdentityPools/${WIF_POOL_ID}/providers/${providerId}`;
-
-    const response = await fetchImpl("https://sts.googleapis.com/v1/token", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
-        subject_token_type: "urn:ietf:params:oauth:token-type:jwt",
-        requested_token_type: "urn:ietf:params:oauth:token-type:access_token",
-        subject_token: subjectToken,
-        audience,
-        scope: "https://www.googleapis.com/auth/cloud-platform",
-      }),
-    });
-
-    if (!response.ok) {
-      const errText = await response.text();
-      throw new Error(`WIF STS token exchange failed (${response.status}): ${errText}`);
-    }
-
-    const data = await response.json();
-    recordWifTokenExchange({ status: "success" });
-    wifTokenCache = {
-      token: data.access_token,
-      expiresAt: now + (data.expires_in - 120) * 1000,
-    };
-    return data.access_token;
-  } catch (error) {
-    recordWifTokenExchange({ status: "failed", reason: error.message });
-    throw error;
+  // Coalesce concurrent cold-cache callers (e.g. parallel Secret Manager loads
+  // at startup) onto a single launcher attestation + STS token exchange. Under
+  // Intel Trust Authority (ITA), each uncached /v1/intel/token call performs a
+  // live remote TDX quote verification; firing 10+ in parallel trips ITA's
+  // per-second HTTP 429 rate limit.
+  if (wifTokenInFlight) {
+    return wifTokenInFlight;
   }
+
+  const exchangePromise = (async () => {
+    try {
+      const subjectToken = await readLauncherSubjectToken({ existsSync, readFileSync, requestDefaultToken });
+      const claims = parseJwtPayload(subjectToken);
+      cachedLauncherClaims = claims;
+      const providerId = resolveWifProviderIdForClaims(claims);
+
+      const audience = `//iam.googleapis.com/projects/${GCP_PROJECT_NUMBER}/locations/global/workloadIdentityPools/${WIF_POOL_ID}/providers/${providerId}`;
+
+      const response = await fetchImpl("https://sts.googleapis.com/v1/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
+          subject_token_type: "urn:ietf:params:oauth:token-type:jwt",
+          requested_token_type: "urn:ietf:params:oauth:token-type:access_token",
+          subject_token: subjectToken,
+          audience,
+          scope: "https://www.googleapis.com/auth/cloud-platform",
+        }),
+      });
+
+      if (!response.ok) {
+        const errText = await response.text();
+        throw new Error(`WIF STS token exchange failed (${response.status}): ${errText}`);
+      }
+
+      const data = await response.json();
+      recordWifTokenExchange({ status: "success" });
+      wifTokenCache = {
+        token: data.access_token,
+        expiresAt: Date.now() + (data.expires_in - 120) * 1000,
+      };
+      return data.access_token;
+    } catch (error) {
+      recordWifTokenExchange({ status: "failed", reason: error.message });
+      throw error;
+    } finally {
+      if (wifTokenInFlight === exchangePromise) {
+        wifTokenInFlight = null;
+      }
+    }
+  })();
+
+  wifTokenInFlight = exchangePromise;
+  return exchangePromise;
 }
 
 export function getLauncherAttestationClaims() {
