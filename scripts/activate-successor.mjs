@@ -427,35 +427,38 @@ async function fetchText(url, { method = "GET", body = null, resolveIp = "", hea
   return text;
 }
 
-async function requestDirect(target, { method, headers, payload }) {
-  const response = await fetch(target, {
-    method,
-    headers,
-    body: payload,
-    signal: AbortSignal.timeout(GOVERNANCE_CALL_TIMEOUT_MS),
-  });
-  return { status: response.status, text: await response.text() };
+// Uses node:https directly (rather than Node's Undici fetch, whose default
+// 300s headersTimeout aborts long-running Gemini HIGH arbitrations even when
+// AbortSignal.timeout is 15 minutes). When `address` is provided, connects to
+// that IP while TLS still verifies the certificate for target.hostname.
+function requestDirect(target, { method, headers, payload }) {
+  return requestHttps(target, { method, headers, payload, address: "" });
 }
 
-// Talks to one TEE by address while TLS still verifies the certificate for
-// the URL's host name.
 function requestPinned(target, { method, headers, payload, address }) {
+  return requestHttps(target, { method, headers, payload, address });
+}
+
+function requestHttps(target, { method, headers, payload, address }) {
   return new Promise((resolve, reject) => {
-    const request = https.request(target, {
+    const requestOptions = {
       method,
       headers: payload ? { ...headers, "Content-Length": Buffer.byteLength(payload) } : headers,
       timeout: GOVERNANCE_CALL_TIMEOUT_MS,
-      lookup: (_hostname, lookupOptions, callback) => (lookupOptions?.all
-        ? callback(null, [{ address, family: 4 }])
-        : callback(null, address, 4)),
-    }, (response) => {
+      ...(address ? {
+        lookup: (_hostname, lookupOptions, callback) => (lookupOptions?.all
+          ? callback(null, [{ address, family: 4 }])
+          : callback(null, address, 4)),
+      } : {}),
+    };
+    const request = https.request(target, requestOptions, (response) => {
       const chunks = [];
       response.on("data", (chunk) => chunks.push(chunk));
       response.on("end", () => resolve({ status: response.statusCode, text: Buffer.concat(chunks).toString("utf8") }));
       response.on("error", (error) => reject(new Error(`${method} ${target.pathname} response failed: ${error.message}`)));
     });
     request.on("timeout", () => request.destroy(new Error("timed out")));
-    request.on("error", (error) => reject(new Error(`${method} ${target.pathname} to ${address} failed: ${error.message}`)));
+    request.on("error", (error) => reject(new Error(`${method} ${target.pathname}${address ? ` to ${address}` : ""} failed: ${error.message}`)));
     if (payload) request.write(payload);
     request.end();
   });
