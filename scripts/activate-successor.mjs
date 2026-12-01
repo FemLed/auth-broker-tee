@@ -442,6 +442,10 @@ function requestPinned(target, { method, headers, payload, address }) {
 function requestHttps(target, { method, headers, payload, address }) {
   return new Promise((resolve, reject) => {
     const requestOptions = {
+      // Disable globalAgent keep-alive pooling so a direct call to the live
+      // hostname and a pinned call to a different IP for the same SNI hostname
+      // (candidateIp vs predecessorIp) can never reuse each other's TLS socket.
+      agent: false,
       method,
       headers: payload ? { ...headers, "Content-Length": Buffer.byteLength(payload) } : headers,
       timeout: GOVERNANCE_CALL_TIMEOUT_MS,
