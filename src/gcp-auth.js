@@ -1,20 +1,25 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import {
+  GCA_DEFAULT_TOKEN_PATH,
+  requestDefaultAttestationToken,
+} from "./attestation.js";
+import { ITA_ISSUER } from "./confidential-space-attestation.js";
 import { recordWifTokenExchange } from "./governance-monitor.js";
 
 const GCP_PROJECT_ID = process.env.GCP_PROJECT_ID;
 const GCP_PROJECT_NUMBER = process.env.GCP_PROJECT_NUMBER;
 const WIF_POOL_ID = "auth-broker-tee-pool";
-const WIF_PROVIDER_ID = "attestation-verifier";
-const ATTESTATION_TOKEN_PATH =
-  "/run/container_launcher/attestation_verifier_claims_token";
+const WIF_PROVIDER_ID_GCA = "attestation-verifier";
+const WIF_PROVIDER_ID_ITA = "attestation-verifier-ita";
+const ATTESTATION_TOKEN_PATH = GCA_DEFAULT_TOKEN_PATH;
 
 let wifTokenCache = null;
+let cachedLauncherClaims = null;
 
-// Test-only hook to pre-prime the WIF token cache so unit tests that exercise
-// downstream KMS/Secret-Manager/GCS code paths do not need a live Confidential
-// Space attestation file at /run/container_launcher/.... Production code never
-// calls this; the attestation file is the only token source on a real VM.
+// Test-only hooks so unit tests that exercise downstream KMS/Secret-Manager/GCS
+// code paths do not need a live Confidential Space launcher. Production code
+// never calls these; the launcher token is the only token source on a real VM.
 export function primeWifTokenForTests(token, ttlMs = 60 * 60 * 1000) {
   if (!token) {
     wifTokenCache = null;
@@ -23,28 +28,68 @@ export function primeWifTokenForTests(token, ttlMs = 60 * 60 * 1000) {
   wifTokenCache = { token, expiresAt: Date.now() + ttlMs };
 }
 
+export function primeLauncherClaimsForTests(claims) {
+  cachedLauncherClaims = claims || null;
+}
+
+function parseJwtPayload(subjectToken) {
+  const parts = String(subjectToken || "").trim().split(".");
+  if (parts.length !== 3) {
+    throw new Error("Launcher attestation token is not a JWT");
+  }
+  return JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+}
+
+export function resolveWifProviderIdForClaims(claims) {
+  return claims?.iss === ITA_ISSUER ? WIF_PROVIDER_ID_ITA : WIF_PROVIDER_ID_GCA;
+}
+
+async function readLauncherSubjectToken({
+  existsSync = fs.existsSync,
+  readFileSync = fs.readFileSync,
+  requestDefaultToken = requestDefaultAttestationToken,
+} = {}) {
+  if (existsSync(ATTESTATION_TOKEN_PATH)) {
+    return readFileSync(ATTESTATION_TOKEN_PATH, "utf8").trim();
+  }
+  return requestDefaultToken({ endpointPath: "/v1/intel/token" });
+}
+
 /**
  * Obtains a federated access token by exchanging the Confidential Space
  * attestation token via Workload Identity Federation (WIF).
  *
- * The attestation token is written to a well-known path by the Confidential
- * Space launcher and is signed by Google Cloud Attestation. The STS exchange
- * returns a short-lived access token scoped to the federated identity, which
- * only has access to secrets whose IAM bindings match the container image
- * digest in the attestation token.
+ * Supports both attestation issuers configured on auth-broker-tee-pool:
+ *   - Google Cloud Attestation (GCA): token read from
+ *     /run/container_launcher/attestation_verifier_claims_token ->
+ *     providers/attestation-verifier
+ *   - Intel Trust Authority (ITA): default token fetched from
+ *     GET /v1/intel/token over /run/container_launcher/teeserver.sock ->
+ *     providers/attestation-verifier-ita
+ *
+ * Both providers map the exact same `attribute.image_digest` principalSet, so
+ * per-secret IAM bindings remain tied strictly to the attested container digest.
  */
-export async function getWifAccessToken() {
+export async function getWifAccessToken({
+  existsSync = fs.existsSync,
+  readFileSync = fs.readFileSync,
+  requestDefaultToken = requestDefaultAttestationToken,
+  fetchImpl = fetch,
+} = {}) {
   const now = Date.now();
   if (wifTokenCache && wifTokenCache.expiresAt > now) {
     return wifTokenCache.token;
   }
 
   try {
-    const subjectToken = fs.readFileSync(ATTESTATION_TOKEN_PATH, "utf8").trim();
+    const subjectToken = await readLauncherSubjectToken({ existsSync, readFileSync, requestDefaultToken });
+    const claims = parseJwtPayload(subjectToken);
+    cachedLauncherClaims = claims;
+    const providerId = resolveWifProviderIdForClaims(claims);
 
-    const audience = `//iam.googleapis.com/projects/${GCP_PROJECT_NUMBER}/locations/global/workloadIdentityPools/${WIF_POOL_ID}/providers/${WIF_PROVIDER_ID}`;
+    const audience = `//iam.googleapis.com/projects/${GCP_PROJECT_NUMBER}/locations/global/workloadIdentityPools/${WIF_POOL_ID}/providers/${providerId}`;
 
-    const response = await fetch("https://sts.googleapis.com/v1/token", {
+    const response = await fetchImpl("https://sts.googleapis.com/v1/token", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -76,12 +121,16 @@ export async function getWifAccessToken() {
 }
 
 export function getLauncherAttestationClaims() {
-  const subjectToken = fs.readFileSync(ATTESTATION_TOKEN_PATH, "utf8").trim();
-  const parts = subjectToken.split(".");
-  if (parts.length !== 3) {
-    throw new Error("Launcher attestation token is not a JWT");
+  if (fs.existsSync(ATTESTATION_TOKEN_PATH)) {
+    const subjectToken = fs.readFileSync(ATTESTATION_TOKEN_PATH, "utf8").trim();
+    const claims = parseJwtPayload(subjectToken);
+    cachedLauncherClaims = claims;
+    return claims;
   }
-  return JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+  if (cachedLauncherClaims) {
+    return cachedLauncherClaims;
+  }
+  throw new Error("Launcher attestation claims unavailable");
 }
 
 export function getAttestedImageDigest() {

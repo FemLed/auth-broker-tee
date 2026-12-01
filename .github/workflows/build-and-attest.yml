@@ -610,7 +610,10 @@ jobs:
           SUCCESSOR_CANDIDATE_IP: ${{ vars.SUCCESSOR_CANDIDATE_IP }}
           SUCCESSOR_ACTIVATION_SERVICE_ACCOUNT: ${{ vars.SUCCESSOR_ACTIVATION_SERVICE_ACCOUNT }}
           ENABLE_SUCCESSOR_CANDIDATE_CREATE: ${{ vars.ENABLE_SUCCESSOR_CANDIDATE_CREATE }}
+          PRIMARY_ZONE: ${{ vars.SUCCESSOR_PRIMARY_ZONE || 'us-west1-b' }}
           CUSTODIAN_ZONE: ${{ vars.SUCCESSOR_CUSTODIAN_ZONE || 'us-west1-b' }}
+          MACHINE_TYPE: ${{ vars.SUCCESSOR_MACHINE_TYPE || 'c3-standard-4' }}
+          ATTESTATION_MODE: ${{ vars.SUCCESSOR_ATTESTATION_MODE || 'gca' }}
         run: |
           if [[ -z "${CANDIDATE_IMAGE_DIGEST}" ]]; then
             echo "::error::build-and-sign did not expose an image digest"
@@ -632,9 +635,26 @@ jobs:
             echo "::error::ENABLE_SUCCESSOR_CANDIDATE_CREATE must be true; this job creates the successor replicas"
             exit 1
           fi
+          if [[ ! "${PRIMARY_ZONE}" =~ ^us-west1-[a-c]$ ]]; then
+            echo "::error::SUCCESSOR_PRIMARY_ZONE must be a us-west1 zone"
+            exit 1
+          fi
           if [[ ! "${CUSTODIAN_ZONE}" =~ ^us-west1-[a-c]$ ]]; then
             echo "::error::SUCCESSOR_CUSTODIAN_ZONE must be a us-west1 zone"
             exit 1
+          fi
+          if [[ "${MACHINE_TYPE}" != "c3-standard-4" && "${MACHINE_TYPE}" != "c4-standard-2" ]]; then
+            echo "::error::SUCCESSOR_MACHINE_TYPE must be c3-standard-4 or c4-standard-2"
+            exit 1
+          fi
+          if [[ "${ATTESTATION_MODE}" != "gca" && "${ATTESTATION_MODE}" != "ita" ]]; then
+            echo "::error::SUCCESSOR_ATTESTATION_MODE must be gca or ita"
+            exit 1
+          fi
+          if [[ "${MACHINE_TYPE}" == c4-* ]]; then
+            boot_disk_type="hyperdisk-balanced"
+          else
+            boot_disk_type="pd-balanced"
           fi
           digest_hex="${CANDIDATE_IMAGE_DIGEST#sha256:}"
           primary="auth-broker-tee-a-${digest_hex:0:12}"
@@ -642,8 +662,12 @@ jobs:
           {
             echo "primary_name=${primary}"
             echo "custodian_name=${custodian}"
+            echo "primary_zone=${PRIMARY_ZONE}"
             echo "custodian_zone=${CUSTODIAN_ZONE}"
-            echo "primary_peer_url=http://${primary}.us-west1-b.c.${GCP_PROJECT_ID}.internal:8080"
+            echo "machine_type=${MACHINE_TYPE}"
+            echo "boot_disk_type=${boot_disk_type}"
+            echo "attestation_mode=${ATTESTATION_MODE}"
+            echo "primary_peer_url=http://${primary}.${PRIMARY_ZONE}.c.${GCP_PROJECT_ID}.internal:8080"
             echo "custodian_peer_url=http://${custodian}.${CUSTODIAN_ZONE}.c.${GCP_PROJECT_ID}.internal:8080"
           } >> "$GITHUB_OUTPUT"
           test -s .compliance-results/summary.json
@@ -699,45 +723,64 @@ jobs:
           CANDIDATE_IMAGE_REF: ${{ needs.build-and-sign.outputs.image_ref }}
           PRIMARY_NAME: ${{ steps.activation-inputs.outputs.primary_name }}
           CUSTODIAN_NAME: ${{ steps.activation-inputs.outputs.custodian_name }}
+          PRIMARY_ZONE: ${{ steps.activation-inputs.outputs.primary_zone }}
           CUSTODIAN_ZONE: ${{ steps.activation-inputs.outputs.custodian_zone }}
+          MACHINE_TYPE: ${{ steps.activation-inputs.outputs.machine_type }}
+          BOOT_DISK_TYPE: ${{ steps.activation-inputs.outputs.boot_disk_type }}
+          ATTESTATION_MODE: ${{ steps.activation-inputs.outputs.attestation_mode }}
           PRIMARY_PEER_URL: ${{ steps.activation-inputs.outputs.primary_peer_url }}
           CUSTODIAN_PEER_URL: ${{ steps.activation-inputs.outputs.custodian_peer_url }}
+          ITA_API_KEY: ${{ secrets.ITA_API_KEY }}
         run: |
           # Slot a takes the handoff; slot b pulls custody from it once it is
           # active. The REPLICA_* values only locate the peer.
-          for pair in "${PRIMARY_NAME}:us-west1-b" "${CUSTODIAN_NAME}:${CUSTODIAN_ZONE}"; do
+          for pair in "${PRIMARY_NAME}:${PRIMARY_ZONE}" "${CUSTODIAN_NAME}:${CUSTODIAN_ZONE}"; do
             if gcloud compute instances describe "${pair%%:*}" --project="${GCP_PROJECT_ID}" --zone="${pair##*:}" >/dev/null 2>&1; then
               echo "::error::Successor replica ${pair%%:*} already exists"
               exit 1
             fi
           done
           base="tee-image-reference=${CANDIDATE_IMAGE_REF}@${CANDIDATE_IMAGE_DIGEST},tee-restart-policy=Always,tee-signed-image-repos=${CANDIDATE_IMAGE_REF}"
+          extra_args=()
+          if [[ "${ATTESTATION_MODE}" == "ita" ]]; then
+            if [[ -z "${ITA_API_KEY}" ]]; then
+              echo "::error::ITA_API_KEY secret is required when SUCCESSOR_ATTESTATION_MODE=ita"
+              exit 1
+            fi
+            ita_key_file="$(mktemp)"
+            chmod 600 "${ita_key_file}"
+            printf '%s' "${ITA_API_KEY}" > "${ita_key_file}"
+            trap 'rm -f "${ita_key_file}"' EXIT
+            base="${base},ita-region=US,tee-disable-gca-refresh=true"
+            extra_args+=(--metadata-from-file="ita-api-key=${ita_key_file}")
+          fi
           create() {
             gcloud compute instances create "$1" \
               --project="${GCP_PROJECT_ID}" \
               --zone="$2" \
-              --machine-type=c3-standard-4 \
+              --machine-type="${MACHINE_TYPE}" \
               --confidential-compute-type=TDX \
               --maintenance-policy=TERMINATE \
               --image-family=confidential-space \
               --image-project=confidential-space-images \
               --boot-disk-size=20GB \
-              --boot-disk-type=pd-balanced \
+              --boot-disk-type="${BOOT_DISK_TYPE}" \
               --service-account="auth-broker-tee@${GCP_PROJECT_ID}.iam.gserviceaccount.com" \
               --scopes=cloud-platform \
               --tags=auth-broker-tee,auth-broker-tee-replica \
               --shielded-secure-boot \
               --shielded-vtpm \
               --shielded-integrity-monitoring \
-              --metadata="$3"
+              --metadata="$3" \
+              "${extra_args[@]}"
           }
-          create "${PRIMARY_NAME}" us-west1-b \
+          create "${PRIMARY_NAME}" "${PRIMARY_ZONE}" \
             "${base},tee-env-REPLICA_ROLE=primary,tee-env-REPLICA_PEER_URL=${CUSTODIAN_PEER_URL},tee-env-REPLICA_PEER_INSTANCE=${CUSTODIAN_NAME}"
           create "${CUSTODIAN_NAME}" "${CUSTODIAN_ZONE}" \
             "${base},tee-env-REPLICA_ROLE=custodian,tee-env-REPLICA_PEER_URL=${PRIMARY_PEER_URL},tee-env-REPLICA_PEER_INSTANCE=${PRIMARY_NAME}"
           candidate_ip=$(gcloud compute instances describe "${PRIMARY_NAME}" \
             --project="${GCP_PROJECT_ID}" \
-            --zone=us-west1-b \
+            --zone="${PRIMARY_ZONE}" \
             --format='value(networkInterfaces[0].accessConfigs[0].natIP)')
           if [[ -z "${candidate_ip}" ]]; then
             echo "::error::Successor replica ${PRIMARY_NAME} did not receive an external IP"
@@ -819,11 +862,12 @@ jobs:
         id: move-address
         env:
           PRIMARY_NAME: ${{ steps.activation-inputs.outputs.primary_name }}
+          PRIMARY_ZONE: ${{ steps.activation-inputs.outputs.primary_zone }}
           CANDIDATE_IMAGE_DIGEST: ${{ needs.build-and-sign.outputs.image_digest }}
           PREDECESSOR_NAME: ${{ steps.predecessor.outputs.name }}
           PREDECESSOR_ZONE: ${{ steps.predecessor.outputs.zone }}
         run: |
-          bash scripts/move-reserved-ip.sh --to "${PRIMARY_NAME}" --to-zone us-west1-b --expect-digest "${CANDIDATE_IMAGE_DIGEST}"
+          bash scripts/move-reserved-ip.sh --to "${PRIMARY_NAME}" --to-zone "${PRIMARY_ZONE}" --expect-digest "${CANDIDATE_IMAGE_DIGEST}"
           predecessor_ip=$(gcloud compute instances describe "${PREDECESSOR_NAME}" --project="${GCP_PROJECT_ID}" \
             --zone="${PREDECESSOR_ZONE}" --format='value(networkInterfaces[0].accessConfigs[0].natIP)')
           echo "predecessor_ip=${predecessor_ip}" >> "$GITHUB_OUTPUT"
@@ -863,6 +907,7 @@ jobs:
         env:
           CANDIDATE_IMAGE_DIGEST: ${{ needs.build-and-sign.outputs.image_digest }}
           PRIMARY_NAME: ${{ steps.activation-inputs.outputs.primary_name }}
+          PRIMARY_ZONE: ${{ steps.activation-inputs.outputs.primary_zone }}
           CUSTODIAN_NAME: ${{ steps.activation-inputs.outputs.custodian_name }}
           CUSTODIAN_ZONE: ${{ steps.activation-inputs.outputs.custodian_zone }}
           SUCCESSOR_CANDIDATE_IP: ${{ steps.create-candidate.outputs.candidate_ip }}
@@ -870,7 +915,7 @@ jobs:
           PREDECESSOR_ZONE: ${{ steps.predecessor.outputs.zone }}
         run: |
           delete_successors() {
-            gcloud compute instances delete "${PRIMARY_NAME}" --project="${GCP_PROJECT_ID}" --zone=us-west1-b --quiet || true
+            gcloud compute instances delete "${PRIMARY_NAME}" --project="${GCP_PROJECT_ID}" --zone="${PRIMARY_ZONE}" --quiet || true
             gcloud compute instances delete "${CUSTODIAN_NAME}" --project="${GCP_PROJECT_ID}" --zone="${CUSTODIAN_ZONE}" --quiet || true
           }
           revoke_candidate_iam() {
@@ -908,7 +953,7 @@ jobs:
                 echo "## Successor applied; handoff not finished"
                 echo ""
                 echo "The successor \`${PRIMARY_NAME}\` is active (its apply reply was lost) and the predecessor \`${PREDECESSOR_NAME}\` is still activating_successor and serving."
-                echo "Nothing was deleted. Move the reserved address with \`bash scripts/move-reserved-ip.sh --to ${PRIMARY_NAME} --to-zone us-west1-b --expect-digest ${CANDIDATE_IMAGE_DIGEST}\`, then run successor-recovery.yml (stage finalize, candidate_ip ${SUCCESSOR_CANDIDATE_IP}) with this run's id; the successor serves its proof again."
+                echo "Nothing was deleted. Move the reserved address with \`bash scripts/move-reserved-ip.sh --to ${PRIMARY_NAME} --to-zone ${PRIMARY_ZONE} --expect-digest ${CANDIDATE_IMAGE_DIGEST}\`, then run successor-recovery.yml (stage finalize, candidate_ip ${SUCCESSOR_CANDIDATE_IP}) with this run's id; the successor serves its proof again."
               } >> "$GITHUB_STEP_SUMMARY"
               exit 1
             fi
@@ -937,7 +982,7 @@ jobs:
             echo "## Successor applied; handoff not finished"
             echo ""
             echo "The successor \`${PRIMARY_NAME}\` is active and the predecessor \`${PREDECESSOR_NAME}\` is still activating_successor and serving."
-            echo "Nothing was deleted. Move the reserved address with \`bash scripts/move-reserved-ip.sh --to ${PRIMARY_NAME} --to-zone us-west1-b --expect-digest ${CANDIDATE_IMAGE_DIGEST}\`, then run successor-recovery.yml (stage finalize) with this run's id."
+            echo "Nothing was deleted. Move the reserved address with \`bash scripts/move-reserved-ip.sh --to ${PRIMARY_NAME} --to-zone ${PRIMARY_ZONE} --expect-digest ${CANDIDATE_IMAGE_DIGEST}\`, then run successor-recovery.yml (stage finalize) with this run's id."
           } >> "$GITHUB_STEP_SUMMARY"
           exit 1
 

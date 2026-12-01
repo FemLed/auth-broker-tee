@@ -75,11 +75,32 @@ on:
         required: false
         default: "240"
         type: string
-      custodian_zone:
-        description: "Zone for replica slot b, the custodian (slot a runs in us-west1-b)"
+      primary_zone:
+        description: "Zone for replica slot a, the primary (us-west1-a for c4-standard-2 TDX)"
         required: false
-        default: "us-west1-b"
+        default: "us-west1-a"
         type: string
+      custodian_zone:
+        description: "Zone for replica slot b, the custodian (us-west1-a for c4-standard-2 TDX)"
+        required: false
+        default: "us-west1-a"
+        type: string
+      machine_type:
+        description: "Confidential VM machine type (Intel TDX)"
+        required: false
+        default: "c4-standard-2"
+        type: choice
+        options:
+          - c4-standard-2
+          - c3-standard-4
+      attestation_mode:
+        description: "Attestation verifier mode (ita required for c4-standard-2 Granite Rapids TDX)"
+        required: false
+        default: "ita"
+        type: choice
+        options:
+          - ita
+          - gca
 
 permissions:
   contents: read
@@ -167,8 +188,13 @@ jobs:
         id: vm
         env:
           IMAGE_DIGEST: ${{ inputs.image_digest }}
+          PRIMARY_ZONE: ${{ inputs.primary_zone }}
           CUSTODIAN_ZONE: ${{ inputs.custodian_zone }}
         run: |
+          if [[ ! "${PRIMARY_ZONE}" =~ ^us-west1-[a-c]$ ]]; then
+            echo "::error::primary_zone must be a us-west1 zone (the reserved address is regional)"
+            exit 1
+          fi
           if [[ ! "${CUSTODIAN_ZONE}" =~ ^us-west1-[a-c]$ ]]; then
             echo "::error::custodian_zone must be a us-west1 zone (the reserved address is regional)"
             exit 1
@@ -177,7 +203,7 @@ jobs:
           short="${digest_hex:0:12}"
           vm_name="auth-broker-tee-a-${short}"
           custodian_name="auth-broker-tee-b-${short}"
-          for pair in "${vm_name}:us-west1-b" "${custodian_name}:${CUSTODIAN_ZONE}"; do
+          for pair in "${vm_name}:${PRIMARY_ZONE}" "${custodian_name}:${CUSTODIAN_ZONE}"; do
             if gcloud compute instances describe "${pair%%:*}" \
                 --project="${GCP_PROJECT_ID}" \
                 --zone="${pair##*:}" >/dev/null 2>&1; then
@@ -188,10 +214,10 @@ jobs:
           {
             echo "vm_name=${vm_name}"
             echo "custodian_name=${custodian_name}"
-            echo "primary_peer_url=http://${vm_name}.us-west1-b.c.${GCP_PROJECT_ID}.internal:8080"
+            echo "primary_peer_url=http://${vm_name}.${PRIMARY_ZONE}.c.${GCP_PROJECT_ID}.internal:8080"
             echo "custodian_peer_url=http://${custodian_name}.${CUSTODIAN_ZONE}.c.${GCP_PROJECT_ID}.internal:8080"
           } >> "$GITHUB_OUTPUT"
-          echo "Replica slot a (primary): ${vm_name}"
+          echo "Replica slot a (primary): ${vm_name} in ${PRIMARY_ZONE}"
           echo "Replica slot b (custodian): ${custodian_name} in ${CUSTODIAN_ZONE}"
 
       - name: Provision inactive candidate VM
@@ -199,6 +225,10 @@ jobs:
         env:
           IMAGE_DIGEST: ${{ inputs.image_digest }}
           IMAGE_REFERENCE: ${{ inputs.image_reference }}
+          PRIMARY_ZONE: ${{ inputs.primary_zone }}
+          MACHINE_TYPE: ${{ inputs.machine_type }}
+          ATTESTATION_MODE: ${{ inputs.attestation_mode }}
+          ITA_API_KEY: ${{ secrets.ITA_API_KEY }}
           VM_NAME: ${{ steps.vm.outputs.vm_name }}
           CUSTODIAN_NAME: ${{ steps.vm.outputs.custodian_name }}
           CUSTODIAN_PEER_URL: ${{ steps.vm.outputs.custodian_peer_url }}
@@ -212,32 +242,51 @@ jobs:
           # the image and are not overridable: the launcher refuses any tee-env
           # value outside allow_env_override. The REPLICA_* values only locate the
           # custodian; custody is granted on its attestation.
+          if [[ "${MACHINE_TYPE}" == c4-* ]]; then
+            boot_disk_type="hyperdisk-balanced"
+          else
+            boot_disk_type="pd-balanced"
+          fi
           metadata="tee-image-reference=${IMAGE_REFERENCE}@${IMAGE_DIGEST}"
           metadata="${metadata},tee-restart-policy=Always"
           metadata="${metadata},tee-signed-image-repos=${IMAGE_REFERENCE}"
           metadata="${metadata},tee-env-REPLICA_ROLE=primary"
           metadata="${metadata},tee-env-REPLICA_PEER_URL=${CUSTODIAN_PEER_URL}"
           metadata="${metadata},tee-env-REPLICA_PEER_INSTANCE=${CUSTODIAN_NAME}"
+          extra_args=()
+          if [[ "${ATTESTATION_MODE}" == "ita" ]]; then
+            if [[ -z "${ITA_API_KEY}" ]]; then
+              echo "::error::ITA_API_KEY secret is required when attestation_mode=ita"
+              exit 1
+            fi
+            ita_key_file="$(mktemp)"
+            chmod 600 "${ita_key_file}"
+            printf '%s' "${ITA_API_KEY}" > "${ita_key_file}"
+            trap 'rm -f "${ita_key_file}"' EXIT
+            metadata="${metadata},ita-region=US,tee-disable-gca-refresh=true"
+            extra_args+=(--metadata-from-file="ita-api-key=${ita_key_file}")
+          fi
           gcloud compute instances create "${VM_NAME}" \
             --project="${GCP_PROJECT_ID}" \
-            --zone=us-west1-b \
-            --machine-type=c3-standard-4 \
+            --zone="${PRIMARY_ZONE}" \
+            --machine-type="${MACHINE_TYPE}" \
             --confidential-compute-type=TDX \
             --maintenance-policy=TERMINATE \
             --image-family=confidential-space \
             --image-project=confidential-space-images \
             --boot-disk-size=20GB \
-            --boot-disk-type=pd-balanced \
+            --boot-disk-type="${boot_disk_type}" \
             --service-account="auth-broker-tee@${GCP_PROJECT_ID}.iam.gserviceaccount.com" \
             --scopes=cloud-platform \
             --tags=auth-broker-tee,auth-broker-tee-replica \
             --shielded-secure-boot \
             --shielded-vtpm \
             --shielded-integrity-monitoring \
-            --metadata="${metadata}"
+            --metadata="${metadata}" \
+            "${extra_args[@]}"
           ip=$(gcloud compute instances describe "${VM_NAME}" \
             --project="${GCP_PROJECT_ID}" \
-            --zone=us-west1-b \
+            --zone="${PRIMARY_ZONE}" \
             --format='value(networkInterfaces[0].accessConfigs[0].natIP)')
           if [[ -z "${ip}" ]]; then
             echo "::error::candidate VM ${VM_NAME} did not receive an external IP"
@@ -388,35 +437,57 @@ jobs:
           IMAGE_REFERENCE: ${{ inputs.image_reference }}
           CUSTODIAN_NAME: ${{ steps.vm.outputs.custodian_name }}
           CUSTODIAN_ZONE: ${{ inputs.custodian_zone }}
+          MACHINE_TYPE: ${{ inputs.machine_type }}
+          ATTESTATION_MODE: ${{ inputs.attestation_mode }}
+          ITA_API_KEY: ${{ secrets.ITA_API_KEY }}
           VM_NAME: ${{ steps.vm.outputs.vm_name }}
           PRIMARY_PEER_URL: ${{ steps.vm.outputs.primary_peer_url }}
         run: |
           # Same image, same candidate WIF window. A custodian mints no TLS and
           # opens no public listener; it pulls custody from slot a over the
           # private network.
+          if [[ "${MACHINE_TYPE}" == c4-* ]]; then
+            boot_disk_type="hyperdisk-balanced"
+          else
+            boot_disk_type="pd-balanced"
+          fi
           metadata="tee-image-reference=${IMAGE_REFERENCE}@${IMAGE_DIGEST}"
           metadata="${metadata},tee-restart-policy=Always"
           metadata="${metadata},tee-signed-image-repos=${IMAGE_REFERENCE}"
           metadata="${metadata},tee-env-REPLICA_ROLE=custodian"
           metadata="${metadata},tee-env-REPLICA_PEER_URL=${PRIMARY_PEER_URL}"
           metadata="${metadata},tee-env-REPLICA_PEER_INSTANCE=${VM_NAME}"
+          extra_args=()
+          if [[ "${ATTESTATION_MODE}" == "ita" ]]; then
+            if [[ -z "${ITA_API_KEY}" ]]; then
+              echo "::error::ITA_API_KEY secret is required when attestation_mode=ita"
+              exit 1
+            fi
+            ita_key_file="$(mktemp)"
+            chmod 600 "${ita_key_file}"
+            printf '%s' "${ITA_API_KEY}" > "${ita_key_file}"
+            trap 'rm -f "${ita_key_file}"' EXIT
+            metadata="${metadata},ita-region=US,tee-disable-gca-refresh=true"
+            extra_args+=(--metadata-from-file="ita-api-key=${ita_key_file}")
+          fi
           gcloud compute instances create "${CUSTODIAN_NAME}" \
             --project="${GCP_PROJECT_ID}" \
             --zone="${CUSTODIAN_ZONE}" \
-            --machine-type=c3-standard-4 \
+            --machine-type="${MACHINE_TYPE}" \
             --confidential-compute-type=TDX \
             --maintenance-policy=TERMINATE \
             --image-family=confidential-space \
             --image-project=confidential-space-images \
             --boot-disk-size=20GB \
-            --boot-disk-type=pd-balanced \
+            --boot-disk-type="${boot_disk_type}" \
             --service-account="auth-broker-tee@${GCP_PROJECT_ID}.iam.gserviceaccount.com" \
             --scopes=cloud-platform \
             --tags=auth-broker-tee,auth-broker-tee-replica \
             --shielded-secure-boot \
             --shielded-vtpm \
             --shielded-integrity-monitoring \
-            --metadata="${metadata}"
+            --metadata="${metadata}" \
+            "${extra_args[@]}"
 
       - name: Wait for the custodian to take custody
         env:
@@ -486,6 +557,7 @@ jobs:
         if: failure()
         env:
           IMAGE_DIGEST: ${{ inputs.image_digest }}
+          PRIMARY_ZONE: ${{ inputs.primary_zone }}
           VM_NAME: ${{ steps.vm.outputs.vm_name }}
           CUSTODIAN_NAME: ${{ steps.vm.outputs.custodian_name }}
           CUSTODIAN_ZONE: ${{ inputs.custodian_zone }}
@@ -501,7 +573,7 @@ jobs:
             --update-env-vars="RECONCILE_OPERATION=revoke,CANDIDATE_IMAGE_DIGEST=${IMAGE_DIGEST}" || true
           if [[ -n "${VM_NAME}" ]]; then
             gcloud compute instances delete "${VM_NAME}" \
-              --zone=us-west1-b --project="${GCP_PROJECT_ID}" --quiet || true
+              --zone="${PRIMARY_ZONE}" --project="${GCP_PROJECT_ID}" --quiet || true
           fi
           if [[ -n "${CUSTODIAN_NAME}" ]]; then
             gcloud compute instances delete "${CUSTODIAN_NAME}" \

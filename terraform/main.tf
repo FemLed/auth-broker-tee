@@ -214,6 +214,44 @@ resource "google_iam_workload_identity_pool_provider" "attestation_verifier" {
   depends_on = [google_project_service.sts]
 }
 
+# Dual-issuer WIF provider for Intel Trust Authority (ITA). Maps the exact same
+# `attribute.image_digest` principalSet as `attestation-verifier` (GCA), so all
+# per-secret, KMS, Vertex AI, and GCS IAM bindings work identically across both
+# issuers while enabling C4 Granite Rapids Intel TDX instances verified directly
+# by Intel's attestation service.
+resource "google_iam_workload_identity_pool_provider" "attestation_verifier_ita" {
+  workload_identity_pool_id          = google_iam_workload_identity_pool.auth_broker.workload_identity_pool_id
+  workload_identity_pool_provider_id = "attestation-verifier-ita"
+  display_name                       = "CS Attestation Verifier (ITA)"
+
+  oidc {
+    issuer_uri        = "https://portal.trustauthority.intel.com"
+    allowed_audiences = ["https://sts.googleapis.com"]
+  }
+
+  attribute_mapping = {
+    "google.subject"         = "\"gcpcs::\"+assertion.submods.container.image_digest+\"::\"+assertion.submods.gce.project_number+\"::\"+assertion.submods.gce.instance_id"
+    "attribute.image_digest" = "assertion.submods.container.image_digest"
+  }
+
+  attribute_condition = join(" && ", concat(
+    [
+      "assertion.swname == 'CONFIDENTIAL_SPACE'",
+      "'STABLE' in assertion.submods.confidential_space.support_attributes",
+      "assertion.hwmodel == 'INTEL_TDX'",
+      "assertion.tdx.cvm_compliance_status == 'gcp_compliant_cvm'",
+      "assertion.tdx.attester_tcb_status == 'UpToDate'",
+      "assertion.submods.gce.project_id == '${var.project_id}'",
+      "'${google_service_account.auth_broker_vm.email}' in assertion.google_service_accounts",
+    ],
+    var.enforce_signed_image_in_wif ? [
+      "${local.accepted_image_signer_celset}.exists(fingerprint, fingerprint in assertion.submods.container.image_signatures.map(sig, sig.signature_algorithm + ':' + sig.key_id))",
+    ] : []
+  ))
+
+  depends_on = [google_project_service.sts]
+}
+
 # ---------------------------------------------------------------------------
 # Secret Manager secret IDs
 #
@@ -442,6 +480,10 @@ output "wif_pool" {
 
 output "wif_provider" {
   value = google_iam_workload_identity_pool_provider.attestation_verifier.workload_identity_pool_provider_id
+}
+
+output "wif_provider_ita" {
+  value = google_iam_workload_identity_pool_provider.attestation_verifier_ita.workload_identity_pool_provider_id
 }
 
 # ---------------------------------------------------------------------------

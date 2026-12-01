@@ -12,9 +12,10 @@ const REPAIR_CALLBACK_URL = "https://oauth-tee.femled.ai/governance/repair-artif
 const REPAIR_REPO_OWNER = "FemLed";
 const REPAIR_REPO_NAME = "auth-broker-tee";
 const TEE_ATTESTATION_TOKEN_PATH = "/run/container_launcher/attestation_verifier_claims_token";
+const TEE_LAUNCHER_SOCKET_PATH = "/run/container_launcher/teeserver.sock";
 
 export async function launchPendingRepairJobs() {
-  if (!existsSync(TEE_ATTESTATION_TOKEN_PATH)) return [];
+  if (!existsSync(TEE_ATTESTATION_TOKEN_PATH) && !existsSync(TEE_LAUNCHER_SOCKET_PATH)) return [];
   const launched = [];
   for (const job of getPendingRepairJobsForLaunch()) {
     await launchRepairJob(job);

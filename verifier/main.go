@@ -69,7 +69,10 @@ import (
 )
 
 const (
+	gcaIssuer               = "https://confidentialcomputing.googleapis.com"
+	itaIssuer               = "https://portal.trustauthority.intel.com"
 	defaultJwksDiscoveryURL = "https://confidentialcomputing.googleapis.com/.well-known/openid-configuration"
+	itaJwksDiscoveryURL     = "https://portal.trustauthority.intel.com/.well-known/openid-configuration"
 	defaultRekorURL         = "https://rekor.sigstore.dev"
 	defaultFulcioURL        = "https://fulcio.sigstore.dev"
 	defaultOIDCIssuer       = "https://token.actions.githubusercontent.com"
@@ -77,6 +80,11 @@ const (
 	expectedDbgStat         = "disabled-since-boot"
 	expectedAudience        = "https://oauth-tee.femled.ai"
 )
+
+var trustedAttestationIssuers = map[string]string{
+	gcaIssuer: defaultJwksDiscoveryURL,
+	itaIssuer: itaJwksDiscoveryURL,
+}
 
 type config struct {
 	teeURL                         string
@@ -624,14 +632,47 @@ type csClaims struct {
 	DbgStat               string                 `json:"dbgstat"`
 	EatNonce              any                    `json:"eat_nonce"`
 	Submods               map[string]any         `json:"submods"`
+	TDX                   map[string]any         `json:"tdx"`
 	HwModel               string                 `json:"hwmodel"`
 	OEMID                 any                    `json:"oemid"`
 	GoogleServiceAccounts []string               `json:"google_service_accounts"`
 	Extra                 map[string]interface{} `json:"-"`
 }
 
+func resolveAttestationDiscoveryURL(overrideURL, token string) (string, string, error) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return "", "", errors.New("attestation token is not a JWT")
+	}
+	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return "", "", fmt.Errorf("decode JWT payload: %w", err)
+	}
+	var unverified struct {
+		Issuer string `json:"iss"`
+	}
+	if err := json.Unmarshal(payloadBytes, &unverified); err != nil {
+		return "", "", fmt.Errorf("parse JWT payload: %w", err)
+	}
+	trustedDiscovery, ok := trustedAttestationIssuers[unverified.Issuer]
+	if !ok {
+		return "", "", fmt.Errorf("untrusted attestation issuer %q", unverified.Issuer)
+	}
+	// If the caller kept the default flag, route by allowlisted issuer so both
+	// Google Cloud Attestation (GCA) and Intel Trust Authority (ITA) verify
+	// transparently. An explicit non-default --jwks-discovery-url override still wins.
+	if overrideURL != "" && overrideURL != defaultJwksDiscoveryURL {
+		return overrideURL, unverified.Issuer, nil
+	}
+	return trustedDiscovery, unverified.Issuer, nil
+}
+
 func verifyAttestationJWT(ctx context.Context, discoveryURL, token, expectedNonce, expectedProjectID string) (*csClaims, error) {
-	jwksURL, err := discoverJWKSURI(ctx, discoveryURL)
+	resolvedDiscoveryURL, expectedIssuer, err := resolveAttestationDiscoveryURL(discoveryURL, token)
+	if err != nil {
+		return nil, err
+	}
+	jwksURL, err := discoverJWKSURI(ctx, resolvedDiscoveryURL)
 	if err != nil {
 		return nil, fmt.Errorf("OIDC discovery: %w", err)
 	}
@@ -641,7 +682,11 @@ func verifyAttestationJWT(ctx context.Context, discoveryURL, token, expectedNonc
 		return nil, fmt.Errorf("load JWKS: %w", err)
 	}
 
-	parser := jwt.NewParser(jwt.WithExpirationRequired())
+	parser := jwt.NewParser(
+		jwt.WithExpirationRequired(),
+		jwt.WithValidMethods([]string{"RS256", "PS384"}),
+		jwt.WithIssuer(expectedIssuer),
+	)
 	claims := &csClaims{}
 	parsedToken, err := parser.ParseWithClaims(token, claims, kf.Keyfunc)
 	if err != nil {
@@ -669,6 +714,17 @@ func verifyAttestationJWT(ctx context.Context, discoveryURL, token, expectedNonc
 	}
 	if claims.DbgStat != expectedDbgStat {
 		return nil, fmt.Errorf("dbgstat=%q, expected %q (TEE may be in debug mode -- SSH could be possible)", claims.DbgStat, expectedDbgStat)
+	}
+	if expectedIssuer == itaIssuer {
+		if claims.HwModel != "INTEL_TDX" {
+			return nil, fmt.Errorf("ITA hwmodel=%q, expected INTEL_TDX", claims.HwModel)
+		}
+		if status := nestedString(claims.TDX, "cvm_compliance_status"); status != "gcp_compliant_cvm" {
+			return nil, fmt.Errorf("ITA tdx.cvm_compliance_status=%q, expected gcp_compliant_cvm", status)
+		}
+		if status := nestedString(claims.TDX, "attester_tcb_status"); status != "UpToDate" {
+			return nil, fmt.Errorf("ITA tdx.attester_tcb_status=%q, expected UpToDate", status)
+		}
 	}
 
 	// Verify nonce echoed back. The attestation endpoint echoes nonces in
