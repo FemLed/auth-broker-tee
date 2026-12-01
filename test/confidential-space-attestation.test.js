@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import {
   computeRefreshDelayMs,
@@ -7,6 +11,7 @@ import {
   getLauncherTokenEndpoint,
   isItaAttestationMode,
   LAUNCHER_SOCKET,
+  requestAttestationToken,
   retryLauncherCall,
 } from "../src/attestation.js";
 import {
@@ -328,4 +333,53 @@ test("retryLauncherCall backs off on transient 429/5xx launcher errors and fails
     /Launcher returned 400/,
   );
   assert.equal(badReqAttempts, 1);
+});
+
+test("requestAttestationToken coalesces concurrent default calls and clears in-flight state after settlement", async () => {
+  const sockPath = path.join(os.tmpdir(), `ab-att-${process.pid}-${Date.now()}.sock`);
+  let callCount = 0;
+  let failNext = false;
+  const server = http.createServer((_req, res) => {
+    callCount += 1;
+    const seq = callCount;
+    setTimeout(() => {
+      if (failNext) {
+        failNext = false;
+        res.writeHead(400, { "Content-Type": "text/plain" });
+        res.end("simulated failure");
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/jwt" });
+      res.end(`token-${seq}`);
+    }, 20);
+  });
+  await new Promise((resolve) => server.listen(sockPath, resolve));
+  try {
+    // 1. Concurrent no-nonce calls coalesce into a single launcher request.
+    const batch1 = await Promise.all([
+      requestAttestationToken([], { socketPath: sockPath, endpointPath: "/v1/intel/token" }),
+      requestAttestationToken([], { socketPath: sockPath, endpointPath: "/v1/intel/token" }),
+      requestAttestationToken([], { socketPath: sockPath, endpointPath: "/v1/intel/token" }),
+    ]);
+    assert.deepEqual(batch1, ["token-1", "token-1", "token-1"]);
+    assert.equal(callCount, 1);
+
+    // 2. Subsequent call after settlement MUST issue a fresh request (no stuck promise).
+    const fresh = await requestAttestationToken([], { socketPath: sockPath, endpointPath: "/v1/intel/token" });
+    assert.equal(fresh, "token-2");
+    assert.equal(callCount, 2);
+
+    // 3. Rejection also clears in-flight state so the next call recovers.
+    failNext = true;
+    await assert.rejects(
+      requestAttestationToken([], { socketPath: sockPath, endpointPath: "/v1/intel/token" }),
+      /Launcher returned 400/,
+    );
+    const recovered = await requestAttestationToken([], { socketPath: sockPath, endpointPath: "/v1/intel/token" });
+    assert.equal(recovered, "token-4");
+    assert.equal(callCount, 4);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    try { fs.unlinkSync(sockPath); } catch {}
+  }
 });
