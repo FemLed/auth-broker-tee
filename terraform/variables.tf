@@ -17,18 +17,18 @@ variable "region" {
 }
 
 variable "zone" {
-  description = "GCP zone for the Confidential VM"
+  description = "GCP zone for the Confidential VM (us-west1-a supports C4 Granite Rapids Intel TDX)"
   type        = string
-  default     = "us-west1-b"
+  default     = "us-west1-a"
 }
 
 variable "machine_type" {
   # Vestigial: the auth-broker-tee VM is created by the build-and-attest /
-  # operator-genesis workflows (Intel TDX, c3), not by Terraform. Kept only
-  # for documentation; changing it here does not provision the VM.
-  description = "Workflow-managed Confidential VM machine type (Intel TDX, c3-standard family)"
+  # replica-enroll / operator-genesis workflows (Intel TDX), not by Terraform.
+  # Kept only for documentation; changing it here does not provision the VM.
+  description = "Workflow-managed Confidential VM machine type (Intel TDX, c4-standard family)"
   type        = string
-  default     = "c3-standard-4"
+  default     = "c4-standard-2"
 }
 
 variable "container_image_digest" {

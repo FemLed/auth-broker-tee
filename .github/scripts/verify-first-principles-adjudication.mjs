@@ -3,7 +3,12 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import { canonicalStringify } from "../../src/canonical-json.js";
 
-const CONFIDENTIAL_SPACE_ISSUER = "https://confidentialcomputing.googleapis.com";
+const GCA_ISSUER = "https://confidentialcomputing.googleapis.com";
+const ITA_ISSUER = "https://portal.trustauthority.intel.com";
+const TRUSTED_ATTESTATION_ISSUERS = Object.freeze({
+  [GCA_ISSUER]: `${GCA_ISSUER}/.well-known/openid-configuration`,
+  [ITA_ISSUER]: `${ITA_ISSUER}/.well-known/openid-configuration`,
+});
 const CONFIDENTIAL_SPACE_AUDIENCE = "https://oauth-tee.femled.ai";
 
 const args = new Map();
@@ -90,8 +95,13 @@ async function verifyConfidentialSpaceAttestation(jwt) {
   const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString());
   const signedData = Buffer.from(`${parts[0]}.${parts[1]}`);
   const signature = Buffer.from(parts[2], "base64url");
+  if (header.alg !== "RS256" && header.alg !== "PS384") {
+    fail(`unexpected attestation JWT algorithm: ${header.alg}`);
+  }
+  const discoveryUrl = TRUSTED_ATTESTATION_ISSUERS[payload.iss];
+  if (!discoveryUrl) fail(`attestation iss mismatch: ${payload.iss}`);
 
-  const discoveryResp = await fetch("https://confidentialcomputing.googleapis.com/.well-known/openid-configuration");
+  const discoveryResp = await fetch(discoveryUrl);
   if (!discoveryResp.ok) fail(`Confidential Space OIDC discovery failed: ${discoveryResp.status}`);
   const discovery = await discoveryResp.json();
   const jwksResp = await fetch(discovery.jwks_uri);
@@ -100,11 +110,27 @@ async function verifyConfidentialSpaceAttestation(jwt) {
   const jwk = jwks.keys.find((key) => key.kid === header.kid);
   if (!jwk) fail(`No Confidential Space JWKS key for kid ${header.kid}`);
 
-  const valid = crypto.verify("RSA-SHA256", signedData, crypto.createPublicKey({ key: jwk, format: "jwk" }), signature);
+  const publicKey = crypto.createPublicKey({ key: jwk, format: "jwk" });
+  const valid = header.alg === "PS384"
+    ? crypto.verify(
+      "sha384",
+      signedData,
+      { key: publicKey, padding: crypto.constants.RSA_PKCS1_PSS_PADDING, saltLength: crypto.constants.RSA_PSS_SALTLEN_DIGEST },
+      signature,
+    )
+    : crypto.verify("RSA-SHA256", signedData, publicKey, signature);
   if (!valid) fail("Confidential Space attestation signature verification failed");
-  if (payload.iss !== CONFIDENTIAL_SPACE_ISSUER) fail(`attestation iss mismatch: ${payload.iss}`);
   if (payload.aud !== CONFIDENTIAL_SPACE_AUDIENCE) fail(`attestation aud mismatch: ${payload.aud}`);
   if (payload.exp && payload.exp < Math.floor(Date.now() / 1000)) fail("attestation is expired");
+  if (payload.iss === ITA_ISSUER) {
+    if (payload.hwmodel !== "INTEL_TDX") fail(`ITA attestation hwmodel mismatch: ${payload.hwmodel}`);
+    if (payload.tdx?.cvm_compliance_status !== "gcp_compliant_cvm") {
+      fail(`ITA attestation cvm_compliance_status mismatch: ${payload.tdx?.cvm_compliance_status}`);
+    }
+    if (payload.tdx?.attester_tcb_status !== "UpToDate") {
+      fail(`ITA attestation attester_tcb_status mismatch: ${payload.tdx?.attester_tcb_status}`);
+    }
+  }
   return payload;
 }
 
