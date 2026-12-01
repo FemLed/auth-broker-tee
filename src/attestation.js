@@ -157,10 +157,37 @@ export function startAttestationRefreshLoop({ onTick } = {}) {
   refresh();
 }
 
-export function requestDefaultAttestationToken({
-  socketPath = LAUNCHER_SOCKET,
-  endpointPath = getLauncherTokenEndpoint(),
+const LAUNCHER_RETRY_MAX_ATTEMPTS = 4;
+const LAUNCHER_RETRY_BASE_DELAY_MS = 1000;
+
+let defaultCustomTokenInFlight = null;
+
+function isTransientLauncherError(err) {
+  const msg = String(err?.message || "");
+  return /Launcher returned (429|5\d\d):|status code 429|Too many requests/i.test(msg);
+}
+
+export async function retryLauncherCall(fn, {
+  maxAttempts = LAUNCHER_RETRY_MAX_ATTEMPTS,
+  baseDelayMs = LAUNCHER_RETRY_BASE_DELAY_MS,
+  sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 } = {}) {
+  let lastError = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastError = err;
+      if (attempt >= maxAttempts || !isTransientLauncherError(err)) {
+        throw err;
+      }
+      await sleepMs(baseDelayMs * (2 ** (attempt - 1)));
+    }
+  }
+  throw lastError;
+}
+
+function requestDefaultAttestationTokenOnce({ socketPath, endpointPath }) {
   return new Promise((resolve, reject) => {
     const request = http.request(
       {
@@ -186,11 +213,18 @@ export function requestDefaultAttestationToken({
   });
 }
 
-export function requestAttestationToken(nonces, {
-  audience = ATTESTATION_AUDIENCE,
+export function requestDefaultAttestationToken({
   socketPath = LAUNCHER_SOCKET,
   endpointPath = getLauncherTokenEndpoint(),
+  retryOptions,
 } = {}) {
+  return retryLauncherCall(
+    () => requestDefaultAttestationTokenOnce({ socketPath, endpointPath }),
+    retryOptions,
+  );
+}
+
+function requestAttestationTokenOnce(nonces, { audience, socketPath, endpointPath }) {
   return new Promise((resolve, reject) => {
     const bodyObj = {
       audience,
@@ -225,4 +259,36 @@ export function requestAttestationToken(nonces, {
     request.write(body);
     request.end();
   });
+}
+
+export function requestAttestationToken(nonces, {
+  audience = ATTESTATION_AUDIENCE,
+  socketPath = LAUNCHER_SOCKET,
+  endpointPath = getLauncherTokenEndpoint(),
+  retryOptions,
+} = {}) {
+  const isDefaultNoNonce = (!Array.isArray(nonces) || nonces.length === 0)
+    && audience === ATTESTATION_AUDIENCE
+    && socketPath === LAUNCHER_SOCKET
+    && !retryOptions;
+
+  if (isDefaultNoNonce && defaultCustomTokenInFlight) {
+    return defaultCustomTokenInFlight;
+  }
+
+  const pending = retryLauncherCall(
+    () => requestAttestationTokenOnce(nonces, { audience, socketPath, endpointPath }),
+    retryOptions,
+  );
+
+  if (!isDefaultNoNonce) {
+    return pending;
+  }
+
+  defaultCustomTokenInFlight = pending.finally(() => {
+    if (defaultCustomTokenInFlight === pending) {
+      defaultCustomTokenInFlight = null;
+    }
+  });
+  return defaultCustomTokenInFlight;
 }

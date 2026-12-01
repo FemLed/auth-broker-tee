@@ -126,6 +126,7 @@ jobs:
             peer-manifest.json >/dev/null \
             || (echo "::error::${peer_name} does not hold the lineage on ${IMAGE_DIGEST}"; jq '{status, role, imageDigest}' peer-manifest.json; exit 1)
           peer_role=$(jq -r .role peer-manifest.json)
+          pre_recorded_at=$(jq -r '.peer.recordedAt // ""' peer-manifest.json)
           if [[ "${peer_role}" == "primary" ]]; then role=custodian; else role=primary; fi
           {
             echo "vm_name=${vm_name}"
@@ -133,6 +134,7 @@ jobs:
             echo "peer_ip=${peer_ip}"
             echo "peer_url=http://${peer_name}.${peer_zone}.c.${GCP_PROJECT_ID}.internal:8080"
             echo "role=${role}"
+            echo "pre_recorded_at=${pre_recorded_at}"
           } >> "$GITHUB_OUTPUT"
           echo "Replacement ${vm_name} will be re-keyed by ${peer_name} (${peer_role}) as ${role}"
 
@@ -195,15 +197,22 @@ jobs:
       - name: Wait for the live replica to re-key the replacement
         env:
           VM_NAME: ${{ steps.slot.outputs.vm_name }}
+          ZONE: ${{ inputs.zone }}
           PEER_IP: ${{ steps.slot.outputs.peer_ip }}
           ROLE: ${{ steps.slot.outputs.role }}
+          PRE_RECORDED_AT: ${{ steps.slot.outputs.pre_recorded_at }}
         run: |
+          new_ip=$(gcloud compute instances describe "${VM_NAME}" --project="${GCP_PROJECT_ID}" --zone="${ZONE}" \
+            --format='value(networkInterfaces[0].accessConfigs[0].natIP)')
           deadline=$(( $(date +%s) + 900 ))
           while [[ $(date +%s) -lt ${deadline} ]]; do
             curl -sS --max-time 15 "http://${PEER_IP}:8080/replica/manifest" > peer-manifest.json || true
-            if jq -e --arg vm "${VM_NAME}" --arg role "${ROLE}" \
-                '.peer.instanceName == $vm and .peer.role == $role' peer-manifest.json >/dev/null 2>&1; then
-              echo "${VM_NAME} holds custody as ${ROLE}"
+            curl -sS --max-time 15 "http://${new_ip}:8080/replica/manifest" > new-manifest.json || true
+            if jq -e --arg vm "${VM_NAME}" --arg role "${ROLE}" --arg pre "${PRE_RECORDED_AT}" \
+                '.peer.instanceName == $vm and .peer.role == $role and (.peer.recordedAt // "") != $pre' peer-manifest.json >/dev/null 2>&1 \
+                && jq -e --arg role "${ROLE}" \
+                '.status == "active" and .role == $role' new-manifest.json >/dev/null 2>&1; then
+              echo "${VM_NAME} (${new_ip}) holds custody as ${ROLE}"
               jq '{status, role, epoch, replicaSerial, peer}' peer-manifest.json
               {
                 echo "## Replica enrolled"
