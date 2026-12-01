@@ -269,26 +269,32 @@ export function requestAttestationToken(nonces, {
 } = {}) {
   const isDefaultNoNonce = (!Array.isArray(nonces) || nonces.length === 0)
     && audience === ATTESTATION_AUDIENCE
-    && socketPath === LAUNCHER_SOCKET
     && !retryOptions;
 
-  if (isDefaultNoNonce && defaultCustomTokenInFlight) {
+  if (!isDefaultNoNonce) {
+    return retryLauncherCall(
+      () => requestAttestationTokenOnce(nonces, { audience, socketPath, endpointPath }),
+      retryOptions,
+    );
+  }
+
+  if (defaultCustomTokenInFlight) {
     return defaultCustomTokenInFlight;
   }
 
-  const pending = retryLauncherCall(
-    () => requestAttestationTokenOnce(nonces, { audience, socketPath, endpointPath }),
-    retryOptions,
-  );
-
-  if (!isDefaultNoNonce) {
-    return pending;
-  }
-
-  defaultCustomTokenInFlight = pending.finally(() => {
-    if (defaultCustomTokenInFlight === pending) {
-      defaultCustomTokenInFlight = null;
+  const inFlight = (async () => {
+    try {
+      return await retryLauncherCall(
+        () => requestAttestationTokenOnce(nonces, { audience, socketPath, endpointPath }),
+        retryOptions,
+      );
+    } finally {
+      if (defaultCustomTokenInFlight === inFlight) {
+        defaultCustomTokenInFlight = null;
+      }
     }
-  });
-  return defaultCustomTokenInFlight;
+  })();
+
+  defaultCustomTokenInFlight = inFlight;
+  return inFlight;
 }
