@@ -131,6 +131,7 @@ jobs:
           {
             echo "vm_name=${vm_name}"
             echo "peer_name=${peer_name}"
+            echo "peer_zone=${peer_zone}"
             echo "peer_ip=${peer_ip}"
             echo "peer_url=http://${peer_name}.${peer_zone}.c.${GCP_PROJECT_ID}.internal:8080"
             echo "role=${role}"
@@ -148,6 +149,7 @@ jobs:
           ITA_API_KEY: ${{ secrets.ITA_API_KEY }}
           VM_NAME: ${{ steps.slot.outputs.vm_name }}
           PEER_NAME: ${{ steps.slot.outputs.peer_name }}
+          PEER_ZONE: ${{ steps.slot.outputs.peer_zone }}
           PEER_URL: ${{ steps.slot.outputs.peer_url }}
           ROLE: ${{ steps.slot.outputs.role }}
         run: |
@@ -162,6 +164,7 @@ jobs:
           metadata="${metadata},tee-env-REPLICA_ROLE=${ROLE}"
           metadata="${metadata},tee-env-REPLICA_PEER_URL=${PEER_URL}"
           metadata="${metadata},tee-env-REPLICA_PEER_INSTANCE=${PEER_NAME}"
+          metadata="${metadata},tee-env-REPLICA_PEER_ZONE=${PEER_ZONE}"
           extra_args=()
           if [[ "${ATTESTATION_MODE}" == "ita" ]]; then
             if [[ -z "${ITA_API_KEY}" ]]; then
