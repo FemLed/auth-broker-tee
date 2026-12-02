@@ -775,9 +775,9 @@ jobs:
               "${extra_args[@]}"
           }
           create "${PRIMARY_NAME}" "${PRIMARY_ZONE}" \
-            "${base},tee-env-REPLICA_ROLE=primary,tee-env-REPLICA_PEER_URL=${CUSTODIAN_PEER_URL},tee-env-REPLICA_PEER_INSTANCE=${CUSTODIAN_NAME}"
+            "${base},tee-env-REPLICA_ROLE=primary,tee-env-REPLICA_PEER_URL=${CUSTODIAN_PEER_URL},tee-env-REPLICA_PEER_INSTANCE=${CUSTODIAN_NAME},tee-env-REPLICA_PEER_ZONE=${CUSTODIAN_ZONE}"
           create "${CUSTODIAN_NAME}" "${CUSTODIAN_ZONE}" \
-            "${base},tee-env-REPLICA_ROLE=custodian,tee-env-REPLICA_PEER_URL=${PRIMARY_PEER_URL},tee-env-REPLICA_PEER_INSTANCE=${PRIMARY_NAME}"
+            "${base},tee-env-REPLICA_ROLE=custodian,tee-env-REPLICA_PEER_URL=${PRIMARY_PEER_URL},tee-env-REPLICA_PEER_INSTANCE=${PRIMARY_NAME},tee-env-REPLICA_PEER_ZONE=${PRIMARY_ZONE}"
           candidate_ip=$(gcloud compute instances describe "${PRIMARY_NAME}" \
             --project="${GCP_PROJECT_ID}" \
             --zone="${PRIMARY_ZONE}" \

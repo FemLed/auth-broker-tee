@@ -128,7 +128,10 @@ export function initializeGovernance({ mode = "inactive", keyMaterial: providedK
     expiredSuccessorActivation: null,
     replicaRole: null,
     replicaSerial: 0,
+    confirmedReplicaSerial: 0,
+    confirmedAdmittedTenants: {},
     replicaPeer: null,
+    fencedActivationKeyIds: new Set(),
     transferredState: {
       schema: "femled.tee.governance.transferred_state.v1",
       routePolicy: emptyRoutePolicyState(),
@@ -1397,6 +1400,73 @@ export function recordReplicaPeer(peer) {
   getGovernanceState().replicaPeer = peer ? { ...peer, recordedAt: new Date().toISOString() } : null;
 }
 
+export function fenceReplicaActivationKeyId(activationKeyId) {
+  if (!activationKeyId) return;
+  const current = getGovernanceState();
+  if (!(current.fencedActivationKeyIds instanceof Set)) {
+    current.fencedActivationKeyIds = new Set();
+  }
+  current.fencedActivationKeyIds.add(activationKeyId);
+}
+
+export function isReplicaActivationKeyIdFenced(activationKeyId) {
+  if (!activationKeyId) return false;
+  const fenced = getGovernanceState().fencedActivationKeyIds;
+  return fenced instanceof Set && fenced.has(activationKeyId);
+}
+
+export function getConfirmedReplicaSerial() {
+  return getGovernanceState().confirmedReplicaSerial || 0;
+}
+
+export function recordConfirmedReplicaSerial(serial) {
+  if (!Number.isInteger(serial) || serial < 0) return;
+  const current = getGovernanceState();
+  if (serial > (current.confirmedReplicaSerial || 0)) {
+    current.confirmedReplicaSerial = serial;
+  }
+}
+
+function mergeConfirmedAdmittedTenants(target, source) {
+  const merged = structuredClone(target || {});
+  for (const [tenantId, admitted] of Object.entries(source || {})) {
+    const prev = merged[tenantId];
+    if (!prev) {
+      merged[tenantId] = structuredClone(admitted);
+    } else {
+      merged[tenantId] = {
+        ...structuredClone(admitted),
+        minRouteVersion: Math.max(prev.minRouteVersion || 0, admitted.minRouteVersion || 0),
+        latestAcceptedRouteVersion: Math.max(prev.latestAcceptedRouteVersion || 0, admitted.latestAcceptedRouteVersion || 0),
+      };
+    }
+  }
+  return merged;
+}
+
+// Advances the custodian's confirmed-state watermark when the primary proves
+// (via a signed sync or heartbeat) that it received an acknowledgement for
+// the custodian's current replicaSerial. Anything at or below the confirmed
+// watermark may have been released externally and can never be rolled back.
+export function confirmCustodianStateUpTo(lastConfirmedReplicaSerial) {
+  return withGovernanceLock((current) => {
+    if (!Number.isInteger(lastConfirmedReplicaSerial) || lastConfirmedReplicaSerial < 0) {
+      throw new Error("lastConfirmedReplicaSerial must be a non-negative integer");
+    }
+    const prevConfirmed = current.confirmedReplicaSerial || 0;
+    if (lastConfirmedReplicaSerial < prevConfirmed) {
+      throw new Error("replica lastConfirmedReplicaSerial cannot decrease");
+    }
+    if (lastConfirmedReplicaSerial >= (current.replicaSerial || 0) && (current.replicaSerial || 0) >= prevConfirmed) {
+      current.confirmedReplicaSerial = current.replicaSerial || 0;
+      current.confirmedAdmittedTenants = mergeConfirmedAdmittedTenants(
+        current.confirmedAdmittedTenants,
+        current.transferredState?.routePolicy?.admittedTenants || {},
+      );
+    }
+  });
+}
+
 export function isGovernanceKeyHolder() {
   const status = getGovernanceState().status;
   return status === ACTIVE || status === ACTIVATING_SUCCESSOR;
@@ -1457,13 +1527,27 @@ export function buildReplicaCustodyTransfer({ recipientActivationPublicKeyPem, a
 
 // Recipient side of custody: only a fresh inactive replica accepts it, and the
 // transferred key must be the key the lineage currently names.
-export function applyReplicaCustodyTransfer({ encryptedState, aad, role, expectedGovernanceKeyId, now = new Date() }) {
+export function applyReplicaCustodyTransfer({
+  encryptedState,
+  aad,
+  role,
+  expectedGovernanceKeyId,
+  expectedSenderActivationPublicKeyPem = null,
+  now = new Date(),
+}) {
   return withGovernanceLock((current) => {
     if (current.status !== INACTIVE || current.lineage.length > 0) {
       throw new Error("replica custody can only be applied by a fresh inactive replica");
     }
     if (!REPLICA_ROLES.has(role)) throw new Error(`unknown replica role ${role}`);
-    const { keyMaterial, state: snapshot } = current.keyMaterial.acceptCustodyTransfer(encryptedState, aad);
+    if (expectedSenderActivationPublicKeyPem
+      && encryptedState?.senderActivationPublicKeyPem !== expectedSenderActivationPublicKeyPem) {
+      throw new Error("replica custody sender activation key does not match the attested peer");
+    }
+    const envelopeToDecrypt = expectedSenderActivationPublicKeyPem
+      ? { ...encryptedState, senderActivationPublicKeyPem: expectedSenderActivationPublicKeyPem }
+      : encryptedState;
+    const { keyMaterial, state: snapshot } = current.keyMaterial.acceptCustodyTransfer(envelopeToDecrypt, aad);
     if (keyMaterial.governanceKeyId !== expectedGovernanceKeyId) {
       throw new Error("replica custody key is not the sender's attested key");
     }
@@ -1476,6 +1560,11 @@ export function applyReplicaCustodyTransfer({ encryptedState, aad, role, expecte
     }
     current.keyMaterial = keyMaterial;
     applyReplicaSnapshot(current, snapshot);
+    current.confirmedReplicaSerial = snapshot.replicaSerial || 0;
+    current.confirmedAdmittedTenants = mergeConfirmedAdmittedTenants(
+      {},
+      current.transferredState?.routePolicy?.admittedTenants || {},
+    );
     current.replicaRole = role;
     current.pendingActivationChallenges.clear();
     return buildGovernanceManifestPayload();
@@ -1490,35 +1579,154 @@ export function buildReplicaSync({ recipientActivationPublicKeyPem, aad }) {
   return current.keyMaterial.encryptStateFor(recipientActivationPublicKeyPem, exportReplicaSnapshot(current), aad);
 }
 
-// Custodian side of state sync: only newer state that extends the custodian's
-// own lineage is applied, including a retirement or a change after one.
-export function applyReplicaSync({ encryptedState, aad, now = new Date() }) {
+function retirementIdentity(payload) {
+  return {
+    retiredEpoch: payload.retiredEpoch,
+    retiredGovernanceKeyId: payload.retiredGovernanceKeyId,
+    successorEpoch: payload.successorEpoch,
+    successorGovernanceKeyId: payload.successorGovernanceKeyId,
+    successorPayloadDigest: payload.successorPayloadDigest,
+  };
+}
+
+function assertMonotonicReplicaSync(current, snapshot, aad, { now }) {
+  if ((snapshot.replicaSerial || 0) <= (current.replicaSerial || 0)) {
+    throw new Error("replica sync is not newer than the custodian's state");
+  }
+  if (aad && snapshot.replicaSerial !== aad.replicaSerial) {
+    throw new Error("replica sync snapshot serial does not match AAD");
+  }
+  const lastConfirmed = aad?.lastConfirmedReplicaSerial;
+  if (!Number.isInteger(lastConfirmed) || lastConfirmed < 0 || lastConfirmed >= snapshot.replicaSerial) {
+    throw new Error("replica sync has invalid lastConfirmedReplicaSerial");
+  }
+  const prevConfirmed = current.confirmedReplicaSerial || 0;
+  if (lastConfirmed < prevConfirmed) {
+    throw new Error("replica sync lastConfirmedReplicaSerial cannot decrease");
+  }
+  let confirmedSerial = prevConfirmed;
+  let confirmedAdmitted = current.confirmedAdmittedTenants || {};
+  if (lastConfirmed >= (current.replicaSerial || 0)) {
+    confirmedSerial = current.replicaSerial || 0;
+    confirmedAdmitted = mergeConfirmedAdmittedTenants(
+      confirmedAdmitted,
+      current.transferredState?.routePolicy?.admittedTenants || {},
+    );
+  }
+  const ownLineageDigest = sha256Digest(canonicalStringify(current.lineage));
+  const prefixDigest = sha256Digest(canonicalStringify(snapshot.lineage.slice(0, current.lineage.length)));
+  if (snapshot.lineage.length < current.lineage.length || prefixDigest !== ownLineageDigest) {
+    throw new Error("replica sync does not extend the custodian's lineage");
+  }
+  if (aad && sha256Digest(canonicalStringify(snapshot.lineage)) !== aad.lineageDigest) {
+    throw new Error("replica sync lineage does not match AAD");
+  }
+  if (current.status === RETIRED && snapshot.status !== RETIRED) {
+    throw new Error(`replica sync cannot roll back ${RETIRED} status to ${snapshot.status}`);
+  }
+  if (current.latestRetirementCertificate) {
+    if (!snapshot.latestRetirementCertificate) {
+      throw new Error("replica sync cannot clear a recorded retirement certificate");
+    }
+    const curRetPayload = verifyGovernanceEnvelope(
+      current.latestRetirementCertificate,
+      current.keyMaterial.governancePublicKeyPem,
+      { now, enforceExpiry: false },
+    );
+    const nextRetPayload = verifyGovernanceEnvelope(
+      snapshot.latestRetirementCertificate,
+      current.keyMaterial.governancePublicKeyPem,
+      { now, enforceExpiry: false },
+    );
+    // Allow idempotent finalizeActivation retries for the exact same retired
+    // successor (which only refresh retiredAt), while rejecting any change to
+    // the retired epoch or successor identity.
+    if (canonicalStringify(retirementIdentity(nextRetPayload)) !== canonicalStringify(retirementIdentity(curRetPayload))) {
+      throw new Error("replica sync cannot replace a recorded retirement certificate for a different successor");
+    }
+  }
+  const curPending = current.pendingSuccessorActivation;
+  if (curPending?.activationProof) {
+    const expectedDigest = curPending.successorPayloadDigest;
+    const expectedProofDigest = curPending.activationProof.payloadDigest;
+    if (snapshot.status === RETIRED) {
+      if (!snapshot.latestRetirementCertificate) {
+        throw new Error("replica sync retiring an activation-proof-locked state requires a retirement certificate");
+      }
+      const retirementPayload = verifyGovernanceEnvelope(
+        snapshot.latestRetirementCertificate,
+        current.keyMaterial.governancePublicKeyPem,
+        { now, enforceExpiry: false },
+      );
+      if (retirementPayload.successorPayloadDigest !== expectedDigest) {
+        throw new Error("replica sync retirement certificate does not match the recorded activationProof successor");
+      }
+    } else if (
+      snapshot.status !== ACTIVATING_SUCCESSOR
+      || snapshot.pendingSuccessorActivation?.successorPayloadDigest !== expectedDigest
+      || snapshot.pendingSuccessorActivation?.activationProof?.payloadDigest !== expectedProofDigest
+    ) {
+      throw new Error("replica sync cannot clear or replace a recorded successor activationProof");
+    }
+  }
+  const nextAdmitted = normalizeTransferredState(snapshot.transferredState || {}).routePolicy.admittedTenants;
+  for (const [tenantId, existing] of Object.entries(confirmedAdmitted)) {
+    const incoming = nextAdmitted[tenantId];
+    if (!incoming) {
+      throw new Error(`replica sync cannot drop admitted tenant ${tenantId}`);
+    }
+    if ((incoming.minRouteVersion || 0) < (existing.minRouteVersion || 0)) {
+      throw new Error(`replica sync cannot decrease minRouteVersion for tenant ${tenantId}`);
+    }
+    if ((incoming.latestAcceptedRouteVersion || 0) < (existing.latestAcceptedRouteVersion || 0)) {
+      throw new Error(`replica sync cannot decrease latestAcceptedRouteVersion for tenant ${tenantId}`);
+    }
+  }
+  return { confirmedSerial, confirmedAdmitted };
+}
+
+// Custodian side of state sync: only newer, monotonic state from the enrolled
+// primary that extends the custodian's own lineage is applied.
+export function applyReplicaSync({ encryptedState, aad, expectedSenderActivationPublicKeyPem = null, now = new Date() }) {
   return withGovernanceLock((current) => {
     if (current.replicaRole !== "custodian") throw new Error("only a custodian applies replica state sync");
     if (![ACTIVE, ACTIVATING_SUCCESSOR, RETIRED].includes(current.status)) {
       throw new Error(`replica sync requires a custodian holding the lineage, got ${current.status}`);
     }
-    const snapshot = current.keyMaterial.decryptState(encryptedState, aad);
+    const expectedSenderPem = expectedSenderActivationPublicKeyPem
+      || (current.replicaPeer?.role === "primary" ? current.replicaPeer.activationPublicKeyPem : null);
+    if (!expectedSenderPem) {
+      throw new Error("replica sync requires an enrolled primary peer activation key");
+    }
+    if (encryptedState?.senderActivationPublicKeyPem !== expectedSenderPem) {
+      throw new Error("replica sync sender activation key does not match the enrolled primary peer");
+    }
+    const snapshot = current.keyMaterial.decryptState({
+      ...encryptedState,
+      senderActivationPublicKeyPem: expectedSenderPem,
+    }, aad);
     verifyReplicaSnapshot(snapshot, { now });
-    if ((snapshot.replicaSerial || 0) <= (current.replicaSerial || 0)) {
-      throw new Error("replica sync is not newer than the custodian's state");
-    }
-    const ownLineageDigest = sha256Digest(canonicalStringify(current.lineage));
-    const prefixDigest = sha256Digest(canonicalStringify(snapshot.lineage.slice(0, current.lineage.length)));
-    if (snapshot.lineage.length < current.lineage.length || prefixDigest !== ownLineageDigest) {
-      throw new Error("replica sync does not extend the custodian's lineage");
-    }
+    const { confirmedSerial, confirmedAdmitted } = assertMonotonicReplicaSync(current, snapshot, aad, { now });
     applyReplicaSnapshot(current, snapshot);
+    current.confirmedReplicaSerial = confirmedSerial;
+    current.confirmedAdmittedTenants = confirmedAdmitted;
     return { status: current.status, epoch: current.epoch, replicaSerial: current.replicaSerial };
   });
 }
 
-// Promotion drops the old primary as peer: an old primary that is still alive
-// can then commit nothing, because its syncs reach a replica that refuses them.
+// Promotion drops and fences the old primary as peer: an old primary that is
+// still alive can then commit nothing, because its syncs reach a replica that
+// refuses them and no network attacker can forge a custodian acknowledgement.
 export function promoteReplicaToPrimary() {
   return withGovernanceLock((current) => {
     if (current.replicaRole !== "custodian") throw new Error("only a custodian can be promoted");
     if (current.status !== ACTIVE) throw new Error(`promotion requires active governance, got ${current.status}`);
+    if (current.replicaPeer?.activationKeyId) {
+      if (!(current.fencedActivationKeyIds instanceof Set)) {
+        current.fencedActivationKeyIds = new Set();
+      }
+      current.fencedActivationKeyIds.add(current.replicaPeer.activationKeyId);
+    }
     current.replicaRole = "primary";
     current.replicaPeer = null;
     return buildGovernanceManifestPayload();

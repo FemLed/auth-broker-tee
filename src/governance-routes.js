@@ -256,7 +256,7 @@ export async function handleReplicaHeartbeat(req, res) {
     return jsonResponse(res, 400, { error: error.message });
   }
   try {
-    return jsonResponse(res, 200, receiveHeartbeat({ heartbeat: body.heartbeat }));
+    return jsonResponse(res, 200, await receiveHeartbeat({ heartbeat: body.heartbeat }));
   } catch (error) {
     return jsonResponse(res, 409, { error: error.message });
   }

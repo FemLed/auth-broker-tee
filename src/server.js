@@ -46,12 +46,13 @@ import {
   isGovernanceActive,
   mayServePath,
   recordAcceptedRouteVersion,
+  recordReplicaHealth,
   setGovernanceStateReplicator,
   setReplicaRole,
   verifyTenantAdmissionEnvelope,
   getGovernanceState,
 } from "./governance-state.js";
-import { replicaConfig, replicateToCustodian, startReplicaSupervisor } from "./governance-replica-custody.js";
+import { replicaConfig, replicateToCustodian, startReplicaSupervisor, superviseOnce } from "./governance-replica-custody.js";
 import { jsonResponse, parseRequestUrl, textResponse } from "./http-helpers.js";
 import { startRenewalLoop, bootstrapTls, getTlsRuntimeStatus } from "./acme-renewal.js";
 import { getCurrentTlsMaterial, setTlsServer } from "./tls-material.js";
@@ -124,39 +125,75 @@ async function main() {
 
   startAttestationRefreshLoop();
   startSelfImprovementLoop();
+  const onCustodyApplied = async () => {
+    try {
+      await initializeRouteRegistry({ skipTenantRouteDocuments: false, ignoreInvalidRouteDocuments: true });
+    } finally {
+      if (getReplicaRole() === "primary") startPublicServiceWithRetry();
+    }
+  };
+
+  // Always wire the promotion handler whenever replica custody is configured,
+  // regardless of launch bootRole (a restarted slot originally launched as
+  // primary may be re-keyed as custodian after a failover). Resolve initial
+  // custody before deciding whether to start the public HTTPS listener so a
+  // custodian never mints an ACME certificate or binds port 443 before
+  // explicit promotion.
+  if (replica.peerUrl) {
+    setReplicaPromotionHandler(startPublicServiceWithRetry);
+    try {
+      await superviseOnce({ config: replica, onCustodyApplied });
+    } catch (error) {
+      recordReplicaHealth({ lastError: error.message });
+      console.warn(`[ReplicaCustody] initial custody check deferred: ${error.message}`);
+    }
+  }
+
   // The role a replica is re-keyed into, not its launch role, decides whether
   // it serves: a promoted custodian that restarts comes back as primary.
   startReplicaSupervisor({
     config: replica,
-    onCustodyApplied: async () => {
-      try {
-        await initializeRouteRegistry({ skipTenantRouteDocuments: false, ignoreInvalidRouteDocuments: true });
-      } finally {
-        if (getReplicaRole() === "primary") startPublicServiceWithRetry();
-      }
-    },
+    onCustodyApplied,
+    runImmediately: !replica.peerUrl,
   });
 
-  // A custodian mints no certificate and opens no public listener until an
-  // explicit failover promotes it.
-  if (replica.peerUrl && replica.bootRole === "custodian") {
-    setReplicaPromotionHandler(startPublicServiceWithRetry);
-  } else {
+  if (getReplicaRole() !== "custodian") {
     await startPublicServiceWithRetry();
   }
 }
 
 // A failed mint keeps the process, and so the in-memory lineage key, alive and
 // retries; the mint ledger refuses attempts beyond the weekly budget.
-async function startPublicServiceWithRetry() {
-  for (;;) {
-    try {
-      return await startPublicService();
-    } catch (error) {
-      console.error(`[Server] public service start failed, retrying in ${PUBLIC_SERVICE_RETRY_MS / 60000} min: ${error.message}`);
-      await new Promise((resolve) => setTimeout(resolve, PUBLIC_SERVICE_RETRY_MS));
+let publicServiceStartPromise = null;
+
+function startPublicServiceWithRetry() {
+  if (getReplicaRole() === "custodian") return Promise.resolve(null);
+  if (publicServiceStartPromise) return publicServiceStartPromise;
+  const run = (async () => {
+    for (;;) {
+      if (getReplicaRole() === "custodian") {
+        if (publicServiceStartPromise === run) publicServiceStartPromise = null;
+        return null;
+      }
+      try {
+        const started = await startPublicService();
+        if (!started && getReplicaRole() === "custodian") {
+          if (publicServiceStartPromise === run) publicServiceStartPromise = null;
+          return null;
+        }
+        return started;
+      } catch (error) {
+        if (getReplicaRole() === "custodian") {
+          if (publicServiceStartPromise === run) publicServiceStartPromise = null;
+          return null;
+        }
+        console.error(`[Server] public service start failed, retrying in ${PUBLIC_SERVICE_RETRY_MS / 60000} min: ${error.message}`);
+        await new Promise((resolve) => setTimeout(resolve, PUBLIC_SERVICE_RETRY_MS));
+      }
     }
-  }
+  })();
+  publicServiceStartPromise = run;
+  return run;
 }
 
 async function handleReplicaPortRequest(req, res) {
@@ -197,7 +234,8 @@ async function handleReplicaPortRequest(req, res) {
 let publicServiceStarted = false;
 
 async function startPublicService() {
-  if (publicServiceStarted) return;
+  if (publicServiceStarted) return true;
+  if (getReplicaRole() === "custodian") return false;
   publicServiceStarted = true;
   // TLS is ephemeral: every public-service start mints a fresh cert in-enclave
   // via ACME DNS-01. The key+cert live ONLY in process memory -- nothing is
@@ -209,6 +247,10 @@ async function startPublicService() {
   } catch (error) {
     publicServiceStarted = false;
     throw error;
+  }
+  if (getReplicaRole() === "custodian") {
+    publicServiceStarted = false;
+    return false;
   }
   const material = getCurrentTlsMaterial();
 
@@ -304,6 +346,7 @@ async function startPublicService() {
   });
 
   startRenewalLoop();
+  return true;
 }
 
 main().catch((err) => {

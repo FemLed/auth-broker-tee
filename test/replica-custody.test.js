@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { Readable } from "node:stream";
 import { createInMemoryGovernanceKeyMaterial, signGovernancePayload } from "../src/governance-crypto.js";
+import { signRetirementCertificate } from "../src/governance-certificates.js";
 import {
   getGovernanceState,
   initializeGovernance,
@@ -17,12 +18,14 @@ import {
   buildKeyAttestation,
   buildReplicaManifest,
   issueCustodyChallenge,
+  parsePeerZoneFromUrl,
   PROMOTION_QUIET_MS,
   promoteToPrimary,
   pullCustodyFromPeer,
   receiveHeartbeat,
   receiveSyncBundle,
   REPLICA_CUSTODY_AUDIENCE,
+  replicaConfig,
   replicateToCustodian,
   resetReplicaCustodyForTests,
   sendHeartbeatToPeer,
@@ -42,6 +45,7 @@ import {
 const SERVICE_ACCOUNT = "auth-broker-tee@prod-femled-couple-router.iam.gserviceaccount.com";
 const A_INSTANCE = "auth-broker-tee-a-bc6e49d016f4";
 const B_INSTANCE = "auth-broker-tee-b-bc6e49d016f4";
+const DEFAULT_ZONE = "us-west1-a";
 const A_ADDRESS = "10.138.0.11";
 const B_ADDRESS = "10.138.0.12";
 const TENANT = "019a8314-3e69-7bb1-b8ee-19bc54723979";
@@ -62,7 +66,7 @@ function createHarness(t) {
     advance(ms) {
       clock += ms;
     },
-    add(name, { instanceName, address, peer, genesis = false }) {
+    add(name, { instanceName, zone = DEFAULT_ZONE, address, peer, genesis = false }) {
       resetGovernanceForTests(null);
       const state = genesis
         ? initializeGovernance({ mode: "genesis", now: new Date("2026-05-05T00:00:00Z") })
@@ -71,12 +75,14 @@ function createHarness(t) {
       const replica = {
         name,
         instanceName,
+        zone,
         address,
         url: `http://${address}:8080`,
         config: {
           bootRole: genesis ? "primary" : "custodian",
           peerUrl: `http://${peer.address}:8080`,
           peerInstance: peer.instanceName,
+          peerZone: peer.zone || DEFAULT_ZONE,
         },
         state,
         down: false,
@@ -104,6 +110,7 @@ function createHarness(t) {
     sleeper: async () => {},
     tokenRequester: async (nonces, { audience }) => JSON.stringify({
       instance: running.instanceName,
+      zone: running.zone,
       nonce: nonces[0],
       audience,
       imageDigest: getGovernanceState().imageDigest,
@@ -115,7 +122,12 @@ function createHarness(t) {
       if (claims.imageDigest !== expectedImageDigest) throw new Error("attestation image digest mismatch");
       return {
         submods: {
-          gce: { project_id: "prod-femled-couple-router", project_number: "125139120897", instance_name: claims.instance },
+          gce: {
+            project_id: "prod-femled-couple-router",
+            project_number: "125139120897",
+            instance_name: claims.instance,
+            zone: claims.zone,
+          },
           confidential_space: { support_attributes: ["LATEST", "STABLE", "USABLE"] },
           container: { image_digest: claims.imageDigest },
         },
@@ -350,7 +362,7 @@ test("a change the custodian does not acknowledge is reverted and never released
   assert.deepEqual(admittedTenants(b), admittedTenants(a));
 });
 
-test("a lost acknowledgement does not wedge the custodian", async (t) => {
+test("a lost acknowledgement does not wedge subsequent commits while confirmed tenants cannot be dropped", async (t) => {
   const harness = createHarness(t);
   const { a, b } = await enrolledPair(harness);
   b.dropReplies = true;
@@ -359,15 +371,22 @@ test("a lost acknowledgement does not wedge the custodian", async (t) => {
     harness.as("a", () => issueTenantAdmissionCertificate(tenantAdmissionFields())),
     /not acknowledged/,
   );
-  // The custodian applied the change, the primary reverted it.
+  // The custodian applied the unconfirmed change; the primary reverted and never released it.
   assert.ok(admittedTenants(b)[TENANT]);
   assert.equal(admittedTenants(a)[TENANT], undefined);
 
+  // Subsequent unrelated commits on the primary succeed because the lost-ack
+  // serial was never confirmed as released.
   b.dropReplies = false;
   await harness.as("a", () => issueTenantAdmissionCertificate(tenantAdmissionFields(OTHER_TENANT)));
   assert.equal(b.state.replicaSerial, a.state.replicaSerial);
   assert.deepEqual(admittedTenants(b), admittedTenants(a));
   assert.equal(admittedTenants(b)[TENANT], undefined);
+  assert.ok(admittedTenants(b)[OTHER_TENANT]);
+
+  // Once acknowledged and confirmed, dropping OTHER_TENANT is permanently rejected.
+  await harness.as("a", () => sendHeartbeatToPeer());
+  assert.ok(b.state.confirmedAdmittedTenants[OTHER_TENANT]);
 });
 
 test("bookkeeping changed outside a commit reaches the custodian in the background", async (t) => {
@@ -400,13 +419,22 @@ test("a retired custodian re-keys nobody", async (t) => {
   assert.equal(restarted.state.status, "inactive");
 });
 
-test("a restarted primary is re-keyed by its custodian and comes back as primary", async (t) => {
+test("a restarted primary is re-keyed by its custodian after silence and fences the old primary", async (t) => {
   const harness = createHarness(t);
   const { a, b } = await enrolledPair(harness);
   await harness.as("a", () => issueTenantAdmissionCertificate(tenantAdmissionFields()));
 
   const restarted = harness.add("a", { instanceName: A_INSTANCE, address: A_ADDRESS, peer: { instanceName: B_INSTANCE, address: B_ADDRESS } });
   restarted.config.bootRole = "primary";
+
+  // Before the quiet period elapses, the custodian refuses to re-key a primary.
+  await assert.rejects(
+    harness.as("a", () => pullCustodyFromPeer({ config: restarted.config })),
+    /re-keying a primary is allowed after/,
+  );
+  assert.equal(restarted.state.status, "inactive");
+
+  harness.advance(PROMOTION_QUIET_MS + 1000);
   const manifest = await harness.as("a", () => pullCustodyFromPeer({ config: restarted.config }));
 
   assert.equal(manifest.status, "active");
@@ -417,6 +445,7 @@ test("a restarted primary is re-keyed by its custodian and comes back as primary
   assert.deepEqual(admittedTenants(restarted), admittedTenants(a));
   assert.equal(restarted.state.replicaPeer.syncUrl, `http://${B_ADDRESS}:8080`);
   assert.equal(b.state.replicaPeer.role, "primary");
+  assert.equal(b.state.fencedActivationKeyIds.has(a.state.keyMaterial.activationKeyId), true);
 
   // The restarted primary's commits reach the same custodian.
   await harness.as("a", () => issueTenantAdmissionCertificate(tenantAdmissionFields(OTHER_TENANT)));
@@ -526,6 +555,242 @@ test("setReplicaRole accepts only the two replica roles", () => {
   setReplicaRole("custodian");
   assert.equal(getGovernanceState().replicaRole, "custodian");
   resetGovernanceForTests(null);
+});
+
+test("replicaConfig derives peerZone from GCE internal DNS and rejects mismatches", () => {
+  assert.equal(
+    parsePeerZoneFromUrl("http://auth-broker-tee-b-766b5005746d.us-west1-a.c.prod-femled-couple-router.internal:8080"),
+    "us-west1-a",
+  );
+  const derived = replicaConfig({
+    REPLICA_ROLE: "primary",
+    REPLICA_PEER_URL: "http://auth-broker-tee-b-766b5005746d.us-west1-a.c.prod-femled-couple-router.internal:8080",
+    REPLICA_PEER_INSTANCE: "auth-broker-tee-b-766b5005746d",
+  });
+  assert.equal(derived.peerZone, "us-west1-a");
+  assert.throws(() => replicaConfig({
+    REPLICA_PEER_URL: "http://auth-broker-tee-b-766b5005746d.us-west1-a.c.prod-femled-couple-router.internal:8080",
+    REPLICA_PEER_ZONE: "us-west1-c",
+  }), /disagrees/);
+});
+
+test("custody refuses a duplicate instance name running in a different GCE zone", async (t) => {
+  const harness = createHarness(t);
+  const { a } = addPrimaryAndCustodian(harness);
+  const rogue = harness.add("rogue", {
+    instanceName: B_INSTANCE,
+    zone: "us-west1-c",
+    address: "10.138.0.99",
+    peer: { instanceName: A_INSTANCE, address: A_ADDRESS, zone: DEFAULT_ZONE },
+  });
+
+  await assert.rejects(
+    harness.as("rogue", () => pullCustodyFromPeer({ config: rogue.config })),
+    /not the configured peer zone/,
+  );
+  assert.equal(rogue.state.status, "inactive");
+  assert.equal(a.state.replicaPeer, null);
+});
+
+test("custodian refuses to re-key a primary while the existing primary is still serving", async (t) => {
+  const harness = createHarness(t);
+  const { a } = await enrolledPair(harness);
+  const roguePrimary = harness.add("rogue-primary", {
+    instanceName: A_INSTANCE,
+    zone: DEFAULT_ZONE,
+    address: "10.138.0.88",
+    peer: { instanceName: B_INSTANCE, address: B_ADDRESS, zone: DEFAULT_ZONE },
+  });
+  harness.advance(PROMOTION_QUIET_MS + 1000);
+
+  await assert.rejects(
+    harness.as("rogue-primary", () => pullCustodyFromPeer({ config: roguePrimary.config })),
+    /still serving; re-keying a primary refused/,
+  );
+  assert.equal(roguePrimary.state.status, "inactive");
+  assert.equal(a.state.status, "active");
+});
+
+test("a spoofed plain-HTTP sync or heartbeat acknowledgement is rejected", async (t) => {
+  const harness = createHarness(t);
+  const { a, b } = await enrolledPair(harness);
+
+  // MITM strips or spoofs the custodian's X25519 sync ack.
+  harness.tamper = (pathname, result) => (pathname === "/replica/sync"
+    ? { status: result.status, epoch: result.epoch, replicaSerial: result.replicaSerial }
+    : result);
+  await assert.rejects(
+    harness.as("a", () => issueTenantAdmissionCertificate(tenantAdmissionFields())),
+    /acknowledgement is missing/,
+  );
+  assert.equal(admittedTenants(a)[TENANT], undefined);
+
+  // MITM tries to forge an ack using a different X25519 key.
+  const attacker = createInMemoryGovernanceKeyMaterial();
+  harness.tamper = (pathname, result) => {
+    if (pathname !== "/replica/sync") return result;
+    return {
+      ...result,
+      ack: attacker.encryptStateFor(a.state.keyMaterial.activationPublicKeyPem, { replicaSerial: result.replicaSerial }, {}),
+    };
+  };
+  await assert.rejects(
+    harness.as("a", () => issueTenantAdmissionCertificate(tenantAdmissionFields())),
+    /not from the enrolled custodian/,
+  );
+
+  // MITM spoofs a heartbeat reply.
+  harness.tamper = (pathname, result) => (pathname === "/replica/heartbeat"
+    ? { status: "active", replicaSerial: result.replicaSerial }
+    : result);
+  await assert.rejects(
+    harness.as("a", () => sendHeartbeatToPeer()),
+    /heartbeat acknowledgement is missing/,
+  );
+  assert.equal(b.state.replicaRole, "custodian");
+});
+
+test("custodian rejects syncs from wrong sender key and rejects non-monotonic state rollbacks", async (t) => {
+  const harness = createHarness(t);
+  const { a, b } = await enrolledPair(harness);
+  await harness.as("a", () => issueTenantAdmissionCertificate(tenantAdmissionFields()));
+
+  const buildTamperedSync = async (mutator, senderKeys = a.state.keyMaterial) => {
+    const snap = structuredClone({
+      schema: "femled.tee.governance.replica_snapshot.v1",
+      status: a.state.status,
+      epoch: a.state.epoch,
+      lineage: a.state.lineage,
+      transferredState: a.state.transferredState,
+      latestPreapproval: a.state.latestPreapproval,
+      latestSuccessorCertificate: a.state.latestSuccessorCertificate,
+      latestRetirementCertificate: a.state.latestRetirementCertificate,
+      pendingSuccessorActivation: a.state.pendingSuccessorActivation,
+      latestActivationProof: a.state.latestActivationProof || null,
+      latestAbortedActivation: a.state.latestAbortedActivation || null,
+      expiredSuccessorActivation: a.state.expiredSuccessorActivation || null,
+      replicaSerial: (b.state.replicaSerial || 0) + 10,
+    });
+    mutator(snap);
+    const lineageDigest = JSON.parse(harness.traffic.findLast((e) => e.pathname === "/replica/sync").request).bundle.payload.aad.lineageDigest;
+    const aad = {
+      schema: "femled.auth_broker.replica_sync_bundle.v1",
+      lineageDigest,
+      epoch: snap.epoch,
+      imageDigest: a.state.imageDigest,
+      replicaSerial: snap.replicaSerial,
+      lastConfirmedReplicaSerial: a.state.confirmedReplicaSerial,
+      senderActivationKeyId: senderKeys.activationKeyId,
+      recipientActivationKeyId: b.state.keyMaterial.activationKeyId,
+      ackNonce: "test-nonce-1234567890",
+    };
+    const encryptedState = senderKeys.encryptStateFor(b.state.keyMaterial.activationPublicKeyPem, snap, aad);
+    return signGovernancePayload({
+      schema: "femled.auth_broker.replica_sync_bundle.v1",
+      aad,
+      encryptedState,
+      issuedAt: "2026-10-14T12:00:00.000Z",
+      expiresAt: "2026-10-14T12:05:00.000Z",
+    }, a.state.keyMaterial);
+  };
+
+  // 1. Wrong sender activation key (even with valid lineage signature).
+  const wrongSenderBundle = await buildTamperedSync(() => {}, createInMemoryGovernanceKeyMaterial());
+  await assert.rejects(
+    harness.as("b", () => receiveSyncBundle({ bundle: wrongSenderBundle })),
+    /not from the enrolled primary peer/,
+  );
+
+  // 2. Decreasing minRouteVersion is rejected.
+  const lowerVersionBundle = await buildTamperedSync((snap) => {
+    snap.transferredState.routePolicy.admittedTenants[TENANT].minRouteVersion = 1;
+  });
+  await assert.rejects(
+    harness.as("b", () => receiveSyncBundle({ bundle: lowerVersionBundle })),
+    /cannot decrease minRouteVersion/,
+  );
+
+  // 3. Dropping a confirmed admitted tenant is rejected.
+  const dropTenantBundle = await buildTamperedSync((snap) => {
+    delete snap.transferredState.routePolicy.admittedTenants[TENANT];
+  });
+  await assert.rejects(
+    harness.as("b", () => receiveSyncBundle({ bundle: dropTenantBundle })),
+    /cannot drop admitted tenant/,
+  );
+
+  // 4. Clearing a recorded activationProof without retiring to that successor is rejected.
+  b.state.status = "activating_successor";
+  b.state.pendingSuccessorActivation = {
+    successorPayloadDigest: `sha256:${"a".repeat(64)}`,
+    activationProof: { payloadDigest: `sha256:${"b".repeat(64)}` },
+  };
+  const clearProofBundle = await buildTamperedSync((snap) => {
+    snap.status = "active";
+    snap.pendingSuccessorActivation = null;
+  });
+  await assert.rejects(
+    harness.as("b", () => receiveSyncBundle({ bundle: clearProofBundle })),
+    /cannot clear or replace a recorded successor activationProof/,
+  );
+
+  // 5. Rolling RETIRED back to ACTIVE is rejected, while an idempotent
+  // retirement retry for the same successor with a fresh retiredAt timestamp
+  // succeeds (preventing finalizeActivation deadlock after a lost ack).
+  const successorDigest = `sha256:${"c".repeat(64)}`;
+  const successorKeyId = `sha256:${"d".repeat(64)}`;
+  const ret1 = await signRetirementCertificate({
+    keyMaterial: a.state.keyMaterial,
+    retiredEpoch: a.state.epoch,
+    successorEpoch: a.state.epoch + 1,
+    successorGovernanceKeyId: successorKeyId,
+    successorPayloadDigest: successorDigest,
+    now: new Date("2026-10-14T12:00:00Z"),
+  });
+  b.state.status = "retired";
+  b.state.latestRetirementCertificate = ret1;
+  b.state.pendingSuccessorActivation = null;
+
+  const unretireBundle = await buildTamperedSync((snap) => {
+    snap.status = "active";
+  });
+  await assert.rejects(
+    harness.as("b", () => receiveSyncBundle({ bundle: unretireBundle })),
+    /cannot roll back retired status/,
+  );
+
+  const retDifferentSuccessor = await signRetirementCertificate({
+    keyMaterial: a.state.keyMaterial,
+    retiredEpoch: a.state.epoch,
+    successorEpoch: a.state.epoch + 1,
+    successorGovernanceKeyId: successorKeyId,
+    successorPayloadDigest: `sha256:${"e".repeat(64)}`,
+    now: new Date("2026-10-14T12:00:10Z"),
+  });
+  const swapSuccessorBundle = await buildTamperedSync((snap) => {
+    snap.status = "retired";
+    snap.latestRetirementCertificate = retDifferentSuccessor;
+  });
+  await assert.rejects(
+    harness.as("b", () => receiveSyncBundle({ bundle: swapSuccessorBundle })),
+    /different successor/,
+  );
+
+  const retRetry = await signRetirementCertificate({
+    keyMaterial: a.state.keyMaterial,
+    retiredEpoch: a.state.epoch,
+    successorEpoch: a.state.epoch + 1,
+    successorGovernanceKeyId: successorKeyId,
+    successorPayloadDigest: successorDigest,
+    now: new Date("2026-10-14T12:00:20Z"),
+  });
+  assert.notEqual(retRetry.payloadDigest, ret1.payloadDigest);
+  const retrySameSuccessorBundle = await buildTamperedSync((snap) => {
+    snap.status = "retired";
+    snap.latestRetirementCertificate = retRetry;
+  });
+  const retryResult = await harness.as("b", () => receiveSyncBundle({ bundle: retrySameSuccessorBundle }));
+  assert.equal(retryResult.status, "retired");
 });
 
 function replicaRequest({ method = "POST", body = null, authorization = null, remoteAddress }) {
