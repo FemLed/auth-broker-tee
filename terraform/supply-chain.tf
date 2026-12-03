@@ -30,6 +30,13 @@ locals {
   # See .github/workflows/genesis-build.yml.
   gh_genesis_build_workflow_subject = "${var.gh_repo}/.github/workflows/genesis-build.yml@${var.gh_branch_ref}"
 
+  # Operator-dispatched replica custody workflows. Same repo+branch pin; both
+  # impersonate the activation SA. replica-enroll.yml creates a replacement
+  # replica that the live one re-keys; replica-failover.yml promotes the
+  # custodian once the primary is gone.
+  gh_replica_enroll_workflow_subject   = "${var.gh_repo}/.github/workflows/replica-enroll.yml@${var.gh_branch_ref}"
+  gh_replica_failover_workflow_subject = "${var.gh_repo}/.github/workflows/replica-failover.yml@${var.gh_branch_ref}"
+
   gh_publisher_workflow_subjects = [
     local.gh_workflow_subject,
     local.gh_genesis_build_workflow_subject,
@@ -86,10 +93,12 @@ resource "google_iam_workload_identity_pool_provider" "github_oidc" {
   #   - genesis-build.yml on workflow_dispatch (operator-approved genesis image
   #     build+sign; gated upstream by the `genesis` GitHub Environment reviewers
   #     and carries the same operator_statement gate in the workflow body)
+  #   - replica-enroll.yml and replica-failover.yml on workflow_dispatch
+  #     (replica custody; each carries its own operator_statement gate)
   attribute_condition = join(" && ", [
     "assertion.repository == '${var.gh_repo}'",
     "assertion.ref == '${var.gh_branch_ref}'",
-    "((assertion.job_workflow_ref == '${local.gh_workflow_subject}' && assertion.event_name == 'push') || (assertion.job_workflow_ref == '${local.gh_operator_genesis_workflow_subject}' && assertion.event_name == 'workflow_dispatch') || (assertion.job_workflow_ref == '${local.gh_genesis_build_workflow_subject}' && assertion.event_name == 'workflow_dispatch'))",
+    "((assertion.job_workflow_ref == '${local.gh_workflow_subject}' && assertion.event_name == 'push') || (assertion.job_workflow_ref == '${local.gh_operator_genesis_workflow_subject}' && assertion.event_name == 'workflow_dispatch') || (assertion.job_workflow_ref == '${local.gh_genesis_build_workflow_subject}' && assertion.event_name == 'workflow_dispatch') || (assertion.job_workflow_ref == '${local.gh_replica_enroll_workflow_subject}' && assertion.event_name == 'workflow_dispatch') || (assertion.job_workflow_ref == '${local.gh_replica_failover_workflow_subject}' && assertion.event_name == 'workflow_dispatch'))",
   ])
 
   depends_on = [google_project_service.sts]
