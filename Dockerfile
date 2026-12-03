@@ -1,4 +1,8 @@
-FROM node:20-alpine@sha256:f25b0e9d3d116e267d4ff69a3a99c0f4cf6ae94eadd87f1bf7bd68ea3ff0bef7
+# Node 20.20.2. Its bundled root store trusts Sectigo Public Server
+# Authentication Root R46, the root Intel Trust Authority's OIDC endpoints
+# chain to; Node 20.2.0's did not, so ITA attestation tokens could not be
+# verified (JWKS fetch failed with SELF_SIGNED_CERT_IN_CHAIN).
+FROM node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293
 
 WORKDIR /app
 
