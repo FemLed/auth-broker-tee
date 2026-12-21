@@ -17,7 +17,7 @@
     "node:events",
     "node:querystring",
     "node:timers",
-    "node:zlib"
+    "node:tls"
   ],
   "external_npm": [
     "@google/genai",

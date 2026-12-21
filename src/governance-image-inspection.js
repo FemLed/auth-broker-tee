@@ -1,11 +1,14 @@
-import { gunzipSync } from "node:zlib";
+import { assertGtsLaunchPolicy, BROKER_IMAGE_REPOSITORY, REPLICA_OVERRIDES, verifyBrokerImage } from "./broker-image.js";
 import { canonicalStringify, sha256Digest } from "./canonical-json.js";
-import { getWifAccessToken } from "./gcp-auth.js";
 import { buildSourceStructureEvidence } from "./source-structure-evidence.js";
+import { GOVERNANCE_CRITICAL_SOURCE_FILES } from "./governance-critical-files.js";
+export { GOVERNANCE_CRITICAL_SOURCE_FILES };
 
 const SOURCE_BEARING_PREFIXES = [
   "src/",
   "test/",
+  "scripts/",
+  "terraform/",
   ".github/scripts/",
   ".github/workflows/",
   ".compliance/",
@@ -17,37 +20,15 @@ const SOURCE_BEARING_FILES = new Set([
   "package-lock.json",
 ]);
 
-export const GOVERNANCE_CRITICAL_SOURCE_FILES = [
-  "Dockerfile",
-  "package.json",
-  "package-lock.json",
-  ".github/workflows/build-and-attest.yml",
-  "src/attestation.js",
-  "src/confidential-space-attestation.js",
-  "src/first-principles-adjudication.js",
-  "src/first-principles-review.js",
-  "src/gcp-auth.js",
-  "src/governance-boundary.js",
-  "src/governance-certificates.js",
-  "src/governance-crypto.js",
-  "src/governance-image-inspection.js",
-  "src/governance-replica-custody.js",
-  "src/governance-routes.js",
-  "src/governance-state.js",
-  "src/governance-successor-decision.js",
-  "src/http-helpers.js",
-  "src/route-registry.js",
-  "src/server.js",
-  "src/vertex-gemini.js",
-  "verifier/main.go",
-];
-
 export async function inspectCandidateImageEvidence({
   candidateImageDigest,
   candidateImageReference = null,
   manifest = null,
   manifestDigest = null,
   config = null,
+  manifestText,
+  configText,
+  requireVerifiedImage = false,
   sourceBundle = null,
   requireCompleteGovernanceCriticalSource = Boolean(sourceBundle?.requireCompleteGovernanceCriticalSource),
 } = {}) {
@@ -55,19 +36,22 @@ export async function inspectCandidateImageEvidence({
     throw new Error("candidateImageDigest must be a sha256 digest");
   }
 
-  let resolvedManifest = manifest;
-  let resolvedConfig = config;
-  if (!resolvedManifest && candidateImageReference) {
-    const fetched = await fetchOciManifestByDigest(candidateImageReference, candidateImageDigest);
-    resolvedManifest = fetched.manifest;
-    manifestDigest = manifestDigest || fetched.manifestDigest;
-    resolvedConfig = resolvedConfig || fetched.config;
+  if (requireVerifiedImage || candidateImageReference) {
+    if (candidateImageReference !== `${BROKER_IMAGE_REPOSITORY}@${candidateImageDigest}`) {
+      throw new Error("Expected the pinned broker image reference");
+    }
+    const image = verifyBrokerImage({ imageDigest: candidateImageDigest, manifestText, configText });
+    assertGtsLaunchPolicy(image, sourceBundle?.headSha);
+    if (manifestDigest !== image.manifestDigest || canonicalStringify(manifest) !== canonicalStringify(image.manifest)
+        || canonicalStringify(config) !== canonicalStringify(image.config)) {
+      throw new Error("Candidate OCI evidence differs from the signed image or reviewed commit");
+    }
   }
 
-  const resolvedManifestDigest = manifestDigest || (resolvedManifest
-    ? sha256Digest(canonicalStringify(resolvedManifest))
+  const resolvedManifestDigest = manifestDigest || (manifest
+    ? sha256Digest(canonicalStringify(manifest))
     : candidateImageDigest);
-  if (resolvedManifest && resolvedManifestDigest !== candidateImageDigest) {
+  if (manifest && resolvedManifestDigest !== candidateImageDigest) {
     throw new Error(`candidate manifest digest mismatch: expected ${candidateImageDigest}, got ${resolvedManifestDigest}`);
   }
 
@@ -77,14 +61,14 @@ export async function inspectCandidateImageEvidence({
   const sourceStructureDigest = sha256Digest(canonicalStringify(sourceStructureEvidence));
   const criticalSourceCompleteness = buildCriticalSourceCompleteness(normalizedSourceBundle.sourceFiles);
   const filesystemDigest = sha256Digest(canonicalStringify({
-    manifest: resolvedManifest || null,
-    config: resolvedConfig || null,
+    manifest,
+    config,
     sourceFiles: normalizedSourceBundle.sourceFiles,
   }));
   const changedFiles = Object.keys(normalizedSourceBundle.sourceFiles).sort();
   const hardCheckResults = runGovernanceHardChecks({
     sourceFiles: normalizedSourceBundle.sourceFiles,
-    config: resolvedConfig,
+    config,
     selfHealingProposalDigest: sourceBundle?.selfHealingProposalDigest || null,
     sourceStructureEvidence,
     criticalSourceCompleteness,
@@ -109,8 +93,8 @@ export async function inspectCandidateImageEvidence({
     criticalSourceCompleteness,
     selfHealingProposalDigest: sourceBundle?.selfHealingProposalDigest || null,
     candidateChangedFiles: changedFiles,
-    manifest: resolvedManifest,
-    config: resolvedConfig,
+    manifest,
+    config,
     hardCheckResults,
     sourceBundleDigest: sha256Digest(canonicalStringify(normalizedSourceBundle)),
     sourceBundleEvidence: normalizeSourceBundleEvidence(sourceBundle || {}),
@@ -186,6 +170,11 @@ export function runGovernanceHardChecks({
   if (/GOVERNANCE|PRIVATE|SECRET/i.test(allowedEnv)) {
     failures.push("candidate launch policy allows governance or secret env override");
   }
+  for (const name of allowedEnv.split(",").map((entry) => entry.trim())) {
+    if (name && !REPLICA_OVERRIDES.includes(name)) {
+      failures.push(`candidate launch policy allows a TLS or identity override: ${name}`);
+    }
+  }
   if (selfHealingProposalDigest && !/^sha256:[a-f0-9]{64}$/i.test(selfHealingProposalDigest)) {
     failures.push("selfHealingProposalDigest must be a sha256 digest");
   }
@@ -227,71 +216,6 @@ export function buildCriticalSourceCompleteness(sourceFiles = {}) {
     presentFiles: present,
     missingFiles: missing,
   };
-}
-
-async function fetchOciManifestByDigest(imageReference, candidateImageDigest) {
-  const parsed = parseImageReference(imageReference, candidateImageDigest);
-  const token = await maybeGetRegistryToken(parsed.registry);
-  const manifestResp = await fetch(`https://${parsed.registry}/v2/${parsed.repository}/manifests/${candidateImageDigest}`, {
-    headers: {
-      Accept: [
-        "application/vnd.oci.image.manifest.v1+json",
-        "application/vnd.docker.distribution.manifest.v2+json",
-      ].join(", "),
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
-    signal: AbortSignal.timeout(15000),
-  });
-  if (!manifestResp.ok) {
-    throw new Error(`candidate image manifest fetch failed: ${manifestResp.status}`);
-  }
-  const manifestText = await manifestResp.text();
-  const manifestDigest = sha256Digest(manifestText);
-  const manifest = JSON.parse(manifestText);
-  let config = null;
-  if (manifest.config?.digest) {
-    const configResp = await fetch(`https://${parsed.registry}/v2/${parsed.repository}/blobs/${manifest.config.digest}`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-      signal: AbortSignal.timeout(15000),
-    });
-    if (!configResp.ok) {
-      throw new Error(`candidate image config fetch failed: ${configResp.status}`);
-    }
-    const bytes = Buffer.from(await configResp.arrayBuffer());
-    config = JSON.parse(maybeGunzip(bytes).toString("utf8"));
-  }
-  return { manifest, manifestDigest, config };
-}
-
-function parseImageReference(imageReference, digest) {
-  const withoutDigest = imageReference.includes("@")
-    ? imageReference.slice(0, imageReference.indexOf("@"))
-    : imageReference;
-  const slash = withoutDigest.indexOf("/");
-  if (slash <= 0) {
-    throw new Error("candidateImageReference must include registry/repository");
-  }
-  return {
-    registry: withoutDigest.slice(0, slash),
-    repository: withoutDigest.slice(slash + 1).replace(/:[^/:]+$/, ""),
-    digest,
-  };
-}
-
-async function maybeGetRegistryToken(registry) {
-  if (!registry.endsWith("pkg.dev")) return null;
-  try {
-    return await getWifAccessToken();
-  } catch {
-    return null;
-  }
-}
-
-function maybeGunzip(bytes) {
-  if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
-    return gunzipSync(bytes);
-  }
-  return bytes;
 }
 
 function normalizeSourceBundle(sourceBundle) {

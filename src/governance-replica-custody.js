@@ -21,7 +21,7 @@ import crypto from "node:crypto";
 import { canonicalStringify, publicKeyFingerprint, sha256Digest } from "./canonical-json.js";
 import { requestAttestationToken } from "./attestation.js";
 import { assertBrokerWorkloadClaims, verifyConfidentialSpaceAttestation } from "./confidential-space-attestation.js";
-import { signGovernancePayload, verifyGovernanceEnvelope } from "./governance-crypto.js";
+import { PROMOTION_AUDIENCE, promotionAad, signGovernancePayload, verifyGovernanceEnvelope } from "./governance-crypto.js";
 import {
   applyReplicaCustodyTransfer,
   applyReplicaSync,
@@ -206,6 +206,7 @@ function consumeCustodyChallenge(challenge, now) {
 }
 
 async function assertPrimarySilentAndUnreachable({ config, now, action }) {
+  const peer = getReplicaPeer();
   const lastContact = Date.parse(getReplicaHealth().lastPrimaryContactAt || "") || 0;
   const silentForMs = now.getTime() - lastContact;
   if (silentForMs < PROMOTION_QUIET_MS) {
@@ -224,6 +225,9 @@ async function assertPrimarySilentAndUnreachable({ config, now, action }) {
         throw new Error(`the primary is still serving; ${action} refused`);
       }
     }
+  }
+  if (peer !== getReplicaPeer() || lastContact !== (Date.parse(getReplicaHealth().lastPrimaryContactAt || "") || 0)) {
+    throw new Error(`the primary changed or made contact during ${action} probes`);
   }
 }
 
@@ -273,6 +277,14 @@ export async function serveCustodyRequest({ challenge, evidence, requesterAddres
     expiresAt: new Date(now.getTime() + BUNDLE_TTL_MS).toISOString(),
   }, current.keyMaterial);
   const senderAttestation = await buildKeyAttestation({ purpose: "custody-send", challenge: bundle.payloadDigest });
+  // A concurrent enrollment, commit or promotion can win while the launcher
+  // attests the bundle. Never send an obsolete transfer or fence the new peer.
+  if (!isGovernanceKeyHolder() || existingPeer !== getReplicaPeer()
+    || (getReplicaRole() || config.bootRole) === role
+    || (current.replicaSerial || 0) !== aad.replicaSerial
+    || isReplicaActivationKeyIdFenced(recipient.activationKeyId)) {
+    throw new Error("replica custody changed during transfer");
+  }
   if (existingPeer?.activationKeyId && existingPeer.activationKeyId !== recipient.activationKeyId) {
     fenceReplicaActivationKeyId(existingPeer.activationKeyId);
   }
@@ -284,9 +296,11 @@ export async function serveCustodyRequest({ challenge, evidence, requesterAddres
     role,
     syncUrl: syncUrlFor(requesterAddress) || config.peerUrl,
   });
+  // Sending the transfer does not prove that the recipient applied it. Wait
+  // for an authenticated heartbeat or sync reply from this activation key.
   recordReplicaHealth(role === "primary"
     ? { lastPrimaryContactAt: now.toISOString(), peerSerial: aad.replicaSerial, lastError: null }
-    : { lastAcknowledgedAt: now.toISOString(), peerSerial: aad.replicaSerial, lastError: null });
+    : { lastAcknowledgedAt: null, peerSerial: null, lastError: null });
   recordConfirmedReplicaSerial(aad.replicaSerial);
   return { bundle, senderAttestation };
 }
@@ -340,7 +354,7 @@ export async function pullCustodyFromPeer({ config = replicaConfig(), now = cust
   });
   recordReplicaHealth(aad.role === "custodian"
     ? { lastPrimaryContactAt: now.toISOString(), lastError: null }
-    : { lastAcknowledgedAt: now.toISOString(), peerSerial: aad.replicaSerial, lastError: null });
+    : { lastAcknowledgedAt: null, peerSerial: null, lastError: null });
   return manifest;
 }
 
@@ -398,9 +412,11 @@ async function pushSyncToPeer({ now = custodyNow() } = {}) {
     ...acknowledged.ack,
     senderActivationPublicKeyPem: peer.activationPublicKeyPem,
   }, expectedAckAad);
-  if (decryptedAck?.schema !== SYNC_ACK_SCHEMA
+  if (getReplicaPeer()?.activationKeyId !== peer.activationKeyId
+    || decryptedAck?.schema !== SYNC_ACK_SCHEMA
     || decryptedAck.bundlePayloadDigest !== bundle.payloadDigest
     || decryptedAck.lineageDigest !== lineageDigest
+    || decryptedAck.status !== current.status || decryptedAck.epoch !== current.epoch
     || decryptedAck.replicaSerial !== aad.replicaSerial) {
     throw new Error(`custodian acknowledged serial ${decryptedAck?.replicaSerial}, not ${aad.replicaSerial}`);
   }
@@ -497,14 +513,23 @@ export async function sendHeartbeatToPeer({ now = custodyNow() } = {}) {
     ...reply.ack,
     senderActivationPublicKeyPem: peer.activationPublicKeyPem,
   }, expectedAckAad);
-  if (decryptedAck?.schema !== HEARTBEAT_ACK_SCHEMA
+  if (getReplicaPeer()?.activationKeyId !== peer.activationKeyId
+    || decryptedAck?.schema !== HEARTBEAT_ACK_SCHEMA
     || decryptedAck.heartbeatPayloadDigest !== heartbeat.payloadDigest
     || decryptedAck.nonce !== nonce
+    || decryptedAck.lineageDigest !== heartbeat.payload.lineageDigest
     || !Number.isInteger(decryptedAck.replicaSerial)) {
     throw new Error("custodian heartbeat acknowledgement failed binding verification");
   }
+  // A newer sync can finish first. Its acknowledgment must not be replaced
+  // by an older heartbeat or a peer which has not applied the current state.
+  if (heartbeat.payload.replicaSerial !== (current.replicaSerial || 0)) return null;
+  if (decryptedAck.replicaSerial !== heartbeat.payload.replicaSerial || decryptedAck.status !== current.status) {
+    backgroundSyncDue = true;
+    recordReplicaHealth({ lastAcknowledgedAt: null, peerSerial: decryptedAck.replicaSerial });
+    throw new Error("custodian heartbeat state is out of sync");
+  }
   recordReplicaHealth({ lastAcknowledgedAt: now.toISOString(), peerSerial: decryptedAck.replicaSerial, lastError: null });
-  if (decryptedAck.replicaSerial < (current.replicaSerial || 0)) backgroundSyncDue = true;
   return { status: decryptedAck.status, replicaSerial: decryptedAck.replicaSerial };
 }
 
@@ -518,6 +543,7 @@ export async function receiveHeartbeat({ heartbeat }, { now = custodyNow() } = {
   const payload = verifyGovernanceEnvelope(heartbeat, current.keyMaterial.governancePublicKeyPem, { now });
   if (payload.schema !== HEARTBEAT_SCHEMA
     || payload.imageDigest !== current.imageDigest
+    || payload.lineageDigest !== sha256Digest(canonicalStringify(current.lineage))
     || payload.recipientActivationKeyId !== current.keyMaterial.activationKeyId) {
     throw new Error("replica heartbeat is not addressed to this custodian");
   }
@@ -582,6 +608,26 @@ export function buildReplicaManifest() {
   };
 }
 
+export async function attestPromotionTarget(challenge) {
+  const manifest = buildReplicaManifest();
+  if (!/^[A-Za-z0-9_-]{43}$/.test(challenge) || manifest.status !== "active" || manifest.role !== "custodian") {
+    throw new Error("Expected a fresh challenge to the active custodian");
+  }
+  const { activationPublicKeyPem } = getGovernanceState().keyMaterial;
+  const payload = { ...promotionAad(manifest), challenge, activationPublicKeyPem, role: manifest.role, status: manifest.status };
+  const payloadDigest = sha256Digest(canonicalStringify(payload));
+  const attestationToken = await requestToken([payloadDigest], { audience: PROMOTION_AUDIENCE });
+  return { payload, payloadDigest, attestationToken };
+}
+
+export function openPromotionCredential(envelope) {
+  const manifest = buildReplicaManifest();
+  if (manifest.status !== "active" || manifest.role !== "custodian") throw new Error("Invalid promotion target");
+  const { token } = getGovernanceState().keyMaterial.decryptState(envelope, promotionAad(manifest));
+  if (!token || typeof token !== "string") throw new Error("Missing promotion credential");
+  return `Bearer ${token}`;
+}
+
 export function watchGovernanceChanges() {
   if (unsubscribeStateChanges) return;
   unsubscribeStateChanges = onGovernanceStateChange((_state, { replicated }) => {
@@ -597,12 +643,17 @@ export function startReplicaSupervisor({
 } = {}) {
   if (supervisorTimer || !config.peerUrl) return;
   watchGovernanceChanges();
+  let running = false;
   const tick = async () => {
+    if (running) return;
+    running = true;
     try {
       await superviseOnce({ config, onCustodyApplied });
     } catch (error) {
       recordReplicaHealth({ lastError: error.message });
       console.error("[ReplicaCustody] supervisor tick failed:", error.message);
+    } finally {
+      running = false;
     }
   };
   supervisorTimer = setInterval(tick, intervalMs);
@@ -638,13 +689,18 @@ function syncUrlFor(address) {
 async function peerJson(url, { method = "GET", body = null, timeoutMs = PEER_TIMEOUT_MS } = {}) {
   const response = await fetchPeer(url, {
     method,
+    redirect: "error",
     headers: body ? { "Content-Type": "application/json" } : {},
     body: body ? JSON.stringify(body) : undefined,
     signal: AbortSignal.timeout(timeoutMs),
   });
   const text = await response.text();
-  if (!response.ok) throw new Error(`${method} ${new URL(url).pathname} returned ${response.status}: ${text.slice(0, 300)}`);
-  return JSON.parse(text);
+  if (!response.ok) throw new Error(`${method} ${new URL(url).pathname} returned ${response.status}`);
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error("Invalid replica response");
+  }
 }
 
 export function setReplicaCustodyDependenciesForTests({ attestationVerifier, tokenRequester, peerFetcher, sleeper, now } = {}) {

@@ -4,6 +4,7 @@ node_modules
 .gitignore
 .compliance
 .compliance-results
+gha-creds-*.json
 verifier
 terraform
 *.md

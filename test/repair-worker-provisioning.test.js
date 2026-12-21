@@ -40,12 +40,17 @@ test("repair-worker runs on pinned mini-swe-agent 2.x without provider tools", (
 
 test("repair-worker Terraform keeps untrusted worker and launcher roles narrow", () => {
   assert.match(terraform, /variable "enable_repair_worker"/);
-  assert.match(terraform, /data "external" "repair_worker_image_digest"/);
+  assert.match(terraform, /condition\s*=\s*var\.repair_worker_image_digest != ""/);
+  assert.match(terraform, /image\s*=\s*"\$\{var\.repair_worker_image\}@\$\{var\.repair_worker_image_digest\}"/);
+  assert.doesNotMatch(terraform, /data "external"|repair_worker_image_tag|:latest/);
   assert.match(terraform, /roles\/aiplatform\.user/);
   assert.match(terraform, /roles\/artifactregistry\.reader/);
   assert.match(terraform, /roles\/cloudbuild\.builds\.viewer/);
   assert.match(terraform, /roles\/logging\.logWriter/);
   assert.match(terraform, /run\.jobs\.runWithOverrides/);
+  assert.match(terraform, /google_cloud_run_v2_job_iam_member" "auth_broker_wif_repair_launcher"/);
+  assert.match(terraform, /name\s*=\s*google_cloud_run_v2_job\.auth_broker_repair_worker\[0\]\.name/);
+  assert.doesNotMatch(terraform, /google_project_iam_member" "auth_broker_wif_repair_launcher"|run\.(executions|operations)\.get/);
 
   for (const forbidden of [
     "roles/editor",

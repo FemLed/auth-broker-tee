@@ -4,19 +4,17 @@
 # This file provisions:
 #   - ECDSA P-256 governance signer key in Cloud KMS, image-baked-fingerprinted
 #     into authoritative-dns-tee's EXTERNAL_TEE_RENEWERS.
-#   - `auth-broker-tee-acme-account-key` Secret Manager secret for the
-#     persistent ACME account key.
+#   - Public CA external account binding creation for the attested active
+#     and candidate images. Each order uses a fresh account in enclave memory.
 #
 # TLS private keys have NO at-rest form. The leaf key+cert are minted fresh in
 # enclave memory on every cold boot (src/acme-renewal.js) and rotated in place
 # via setSecureContext; nothing is sealed to KMS or written to GCS/Secret
 # Manager. This deliberately removes the previous sealed-TLS capsule so that a
 # GCP project/org IAM owner -- who can self-grant KMS decrypt -- has no
-# ciphertext to unwrap. The trade-off is that each boot consumes a Let's
-# Encrypt issuance (guarded by the non-secret mint ledger in src/tls-mint-log.js).
+# ciphertext to unwrap. Each public-service boot consumes a GTS order.
 #
-# The former `tls-sealing` ENCRYPT_DECRYPT key is RETIRED below (all IAM grants
-# removed); see the note on that resource for the post-cutover destroy step.
+# Keep the retired `tls-sealing` key without IAM grants.
 # ============================================================================
 
 resource "google_kms_key_ring" "acme_renewer" {
@@ -41,52 +39,50 @@ resource "google_kms_crypto_key" "renewer_governance_signer" {
 }
 
 resource "google_kms_crypto_key_iam_member" "renewer_signer" {
+  for_each      = local.broker_wif_principals
   crypto_key_id = google_kms_crypto_key.renewer_governance_signer.id
   role          = "roles/cloudkms.signerVerifier"
-  member        = local.wif_principal
+  member        = each.value
 }
 
 resource "google_kms_crypto_key_iam_member" "renewer_signer_viewer" {
-  crypto_key_id = google_kms_crypto_key.renewer_governance_signer.id
-  role          = "roles/cloudkms.viewer"
-  member        = local.wif_principal
-}
-
-resource "google_kms_crypto_key_iam_member" "renewer_signer_candidates" {
-  for_each      = toset(local.candidate_wif_principals)
-  crypto_key_id = google_kms_crypto_key.renewer_governance_signer.id
-  role          = "roles/cloudkms.signerVerifier"
-  member        = each.value
-}
-
-resource "google_kms_crypto_key_iam_member" "renewer_signer_viewer_candidates" {
-  for_each      = toset(local.candidate_wif_principals)
+  for_each      = local.broker_wif_principals
   crypto_key_id = google_kms_crypto_key.renewer_governance_signer.id
   role          = "roles/cloudkms.viewer"
   member        = each.value
 }
 
-# Persistent ACME account key. Generated on first run by the in-TEE renewer
-# and sealed via addVersion. Compromise is bounded: the holder can ask LE for
-# orders, but DNS-01 still requires the DNS-TEE quorum + scope predicate.
-resource "google_secret_manager_secret" "acme_account_key" {
-  secret_id = local.secret_ids.acme_account_key
+# Use a single set keyed by principal so promoting a candidate never removes
+# its EAB role. Other workloads in this project manage their own grants.
+resource "google_project_iam_member" "public_ca_binding_creator" {
+  for_each   = local.broker_wif_principals
+  project    = var.project_id
+  role       = "roles/publicca.externalAccountKeyCreator"
+  member     = each.value
+  depends_on = [google_project_service.public_ca]
 
-  replication {
-    auto {}
+  lifecycle {
+    # With the old digest still active, a full apply would remove the secret
+    # and ledger grants it needs on restart. Stage only the prerequisites.
+    precondition {
+      condition     = !local.legacy_broker_serving
+      error_message = "The epoch-1 broker is still pinned. Stage only the prerequisites in GTS_ROLLOUT.md; reconcile the active digest after signed retirement."
+    }
   }
 }
 
-# RETIRED: the `tls-sealing` ENCRYPT_DECRYPT key formerly wrapped the DEK of the
-# sealed TLS capsule. TLS is now ephemeral (minted fresh in-enclave every boot,
-# never persisted), so NO principal is granted encrypt/decrypt on this key -- a
-# GCP project/org IAM owner therefore has nothing to unwrap. `prevent_destroy`
-# is cleared so a follow-up apply can destroy the key entirely.
-#
-# CUTOVER (operator, after the ephemeral image is confirmed active): delete the
-# stale `tls/oauth-tee.tls-capsule.v1.json` object from the capsule bucket, then
-# remove this resource in a follow-up apply to destroy the key. Until then the
-# key exists with no IAM bindings and no ciphertext referencing it.
+# Keep the legacy key for separately approved in-enclave account deactivation.
+# The full apply removes predecessor IAM; perform it only after the handoff.
+removed {
+  from = google_secret_manager_secret.acme_account_key
+  lifecycle {
+    destroy = false
+  }
+}
+
+# The former TLS capsule key has no grants. Historical retention and key
+# retirement require separate review; GTS rollout never destroys key versions
+# or objects.
 resource "google_kms_crypto_key" "tls_sealing" {
   name     = "tls-sealing"
   key_ring = google_kms_key_ring.acme_renewer.id
@@ -98,7 +94,7 @@ resource "google_kms_crypto_key" "tls_sealing" {
   }
 
   lifecycle {
-    prevent_destroy = false
+    prevent_destroy = true
   }
 }
 

@@ -54,8 +54,8 @@ import {
 } from "./governance-state.js";
 import { replicaConfig, replicateToCustodian, startReplicaSupervisor, superviseOnce } from "./governance-replica-custody.js";
 import { jsonResponse, parseRequestUrl, textResponse } from "./http-helpers.js";
-import { startRenewalLoop, bootstrapTls, getTlsRuntimeStatus } from "./acme-renewal.js";
-import { getCurrentTlsMaterial, setTlsServer } from "./tls-material.js";
+import { startRenewalLoop, relinquishPublicTls, bootstrapTls, getTlsRuntimeStatus, mayIssuePublicTls } from "./acme-renewal.js";
+import { closePublicTls, getCurrentTlsMaterial, setTlsServer } from "./tls-material.js";
 import {
   initializeRouteRegistry,
   setAcceptedRouteRecorder,
@@ -102,7 +102,8 @@ async function main() {
   // only through genesis, successor activation, or replica custody.
   await initializeGovernanceAsync();
   const replica = replicaConfig();
-  if (replica.peerUrl) setReplicaRole(replica.bootRole);
+  // Even if discovery is missing, a slot launched as custodian cannot issue.
+  setReplicaRole(replica.bootRole);
   setGovernanceStateReplicator(replicateToCustodian);
   setTenantAdmissionVerifier(verifyTenantAdmissionEnvelope);
   setAcceptedRouteRecorder(recordAcceptedRouteVersion);
@@ -126,6 +127,10 @@ async function main() {
   startAttestationRefreshLoop();
   startSelfImprovementLoop();
   const onCustodyApplied = async () => {
+    if (getReplicaRole() === "custodian") {
+      relinquishPublicTls();
+      publicServiceStarted = false;
+    }
     try {
       await initializeRouteRegistry({ skipTenantRouteDocuments: false, ignoreInvalidRouteDocuments: true });
     } finally {
@@ -157,43 +162,31 @@ async function main() {
     runImmediately: !replica.peerUrl,
   });
 
-  if (getReplicaRole() !== "custodian") {
-    await startPublicServiceWithRetry();
-  }
+  await startPublicServiceWithRetry();
 }
 
-// A failed mint keeps the process, and so the in-memory lineage key, alive and
-// retries; the mint ledger refuses attempts beyond the weekly budget.
+// Keep custody and the in-memory lineage key alive across bounded GTS retry
+// cycles. bootstrapTls also enforces any outstanding Retry-After deadline.
 let publicServiceStartPromise = null;
 
 function startPublicServiceWithRetry() {
-  if (getReplicaRole() === "custodian") return Promise.resolve(null);
+  if (!mayIssuePublicTls()) return Promise.resolve(null);
+  if (publicServiceStarted) return Promise.resolve(true);
   if (publicServiceStartPromise) return publicServiceStartPromise;
-  const run = (async () => {
-    for (;;) {
-      if (getReplicaRole() === "custodian") {
-        if (publicServiceStartPromise === run) publicServiceStartPromise = null;
-        return null;
-      }
+  publicServiceStartPromise = (async () => {
+    while (mayIssuePublicTls()) {
       try {
-        const started = await startPublicService();
-        if (!started && getReplicaRole() === "custodian") {
-          if (publicServiceStartPromise === run) publicServiceStartPromise = null;
-          return null;
-        }
-        return started;
-      } catch (error) {
-        if (getReplicaRole() === "custodian") {
-          if (publicServiceStartPromise === run) publicServiceStartPromise = null;
-          return null;
-        }
-        console.error(`[Server] public service start failed, retrying in ${PUBLIC_SERVICE_RETRY_MS / 60000} min: ${error.message}`);
+        return await startPublicService();
+      } catch {
+        closePublicTls();
+        if (!mayIssuePublicTls()) break;
+        console.error(`[Server] public service start failed, retrying in ${PUBLIC_SERVICE_RETRY_MS / 60000} min`);
         await new Promise((resolve) => setTimeout(resolve, PUBLIC_SERVICE_RETRY_MS));
       }
     }
-  })();
-  publicServiceStartPromise = run;
-  return run;
+    return null;
+  })().finally(() => { publicServiceStartPromise = null; });
+  return publicServiceStartPromise;
 }
 
 async function handleReplicaPortRequest(req, res) {
@@ -208,6 +201,7 @@ async function handleReplicaPortRequest(req, res) {
         return jsonResponse(res, 200, {
           status: "ok",
           governance: { status: gov.status, epoch: gov.epoch, replicaRole: gov.replicaRole || null },
+          tls: getTlsRuntimeStatus(),
         });
       }
       case "/replica/manifest":
@@ -234,22 +228,11 @@ async function handleReplicaPortRequest(req, res) {
 let publicServiceStarted = false;
 
 async function startPublicService() {
-  if (publicServiceStarted) return true;
-  if (getReplicaRole() === "custodian") return false;
-  publicServiceStarted = true;
-  // TLS is ephemeral: every public-service start mints a fresh cert in-enclave
-  // via ACME DNS-01. The key+cert live ONLY in process memory -- nothing is
-  // sealed to KMS or written to GCS/Secret Manager, so a GCP project/org IAM
-  // owner has nothing to decrypt. A non-secret mint ledger guards against a
-  // reboot loop exhausting the Let's Encrypt weekly limit.
-  try {
-    await bootstrapTls();
-  } catch (error) {
-    publicServiceStarted = false;
-    throw error;
-  }
-  if (getReplicaRole() === "custodian") {
-    publicServiceStarted = false;
+  // Even an inactive successor needs a validated GTS certificate for the
+  // handoff. Never bind with a temporary certificate or a persisted key.
+  await bootstrapTls();
+  if (!mayIssuePublicTls()) {
+    closePublicTls();
     return false;
   }
   const material = getCurrentTlsMaterial();
@@ -337,14 +320,21 @@ async function startPublicService() {
     }
   });
 
-  // Hand the listener to the TLS holder so renewals and lineage-driven
-  // re-mints rotate the secure context in place (no VM reset).
-  setTlsServer(server);
-
-  server.listen(PORT, () => {
-    console.log(`Auth broker listening on port ${PORT} (HTTPS)`);
+  // A bind error must not terminate an enclave holding the lineage key.
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(PORT, () => {
+      server.off("error", reject);
+      resolve();
+    });
   });
-
+  setTlsServer(server);
+  if (!mayIssuePublicTls()) {
+    closePublicTls();
+    return false;
+  }
+  publicServiceStarted = true;
+  console.log(`Auth broker listening on port ${PORT} (HTTPS)`);
   startRenewalLoop();
   return true;
 }

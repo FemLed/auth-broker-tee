@@ -5,6 +5,7 @@ import {
 import { getAttestedImageDigest, getLauncherAttestationClaims } from "./gcp-auth.js";
 import { jsonResponse, textResponse } from "./http-helpers.js";
 import { requestAttestationToken } from "./attestation.js";
+import { ADJUDICATION_AUDIENCE } from "./confidential-space-attestation.js";
 import { verifyGitHubActionsOidc } from "./github-oidc.js";
 import {
   buildFirstPrinciplesPrompt,
@@ -204,7 +205,7 @@ export async function adjudicate(request, oidcClaims, {
     },
   };
 
-  return attest(payload);
+  return attest(payload, { audience: ADJUDICATION_AUDIENCE });
 }
 
 function buildPolicyPayload() {
@@ -257,12 +258,12 @@ function buildPolicyPayload() {
   };
 }
 
-async function attestPayload(payload) {
+async function attestPayload(payload, options) {
   const payloadDigest = sha256Digest(canonicalStringify(payload));
   return {
     payload,
     payloadDigest,
-    attestationToken: await requestAttestationToken([payloadDigest]),
+    attestationToken: await requestAttestationToken([payloadDigest], options),
     attestationBinding: "google-confidential-space-eat-nonce-sha256",
   };
 }

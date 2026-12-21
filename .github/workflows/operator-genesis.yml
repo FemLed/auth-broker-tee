@@ -1,11 +1,8 @@
-## Operator-authorized broken-continuity re-genesis for auth-broker-tee
-## (first-class, repeatable).
+## Isolated operator-authorized genesis for an uninitialized broker.
 ##
-## Use ONLY for a deliberate broken-continuity event: the active TEE's
-## first-principles policy is incompatible with the candidate image, OR there is
-## no recoverable active TEE (e.g. an unrecoverably inactive broker). This is an
-## explicit lineage RESET, not a predecessor-approved successor. Continuity is
-## broken: the new lineage starts at epoch 1 and is NOT trusted by relying
+## A review refusal or a TLS failure cannot authorize genesis. The GTS
+## migration uses the live predecessor. Genesis requires separate consent
+## to an independent lineage, which starts at epoch 1 and is NOT trusted by relying
 ## parties (tenants, the external verifier run with --require-successor-lineage,
 ## sibling TEEs) until they explicitly re-admit it.
 ##
@@ -13,8 +10,8 @@
 ##   1. The signed genesis image exists, built by genesis-build.yml under the
 ##      `genesis` GitHub Environment (required-reviewer approval). Pass its
 ##      digest as image_digest and the same commit as source_revision.
-##   2. This workflow opens the candidate WIF window itself (the candidate
-##      reconciler), so no manual Terraform candidate_image_digests edit is needed.
+##   2. All four DNS slots attest this exact signed digest in both registries.
+##      Public CA and the constrained candidate reconciler are ready.
 ##
 ## What this workflow does:
 ##   1. Opens the candidate WIF window for the image digest
@@ -34,19 +31,13 @@
 ##   7. Provisions replica slot b (the custodian). It mints no TLS and opens no
 ##      public listener; it pulls custody of the lineage key from slot a with
 ##      key-bound attestation, and the workflow waits until slot a's manifest
-##      names it as custodian. Uploads evidence. On failure, revokes the
-##      candidate window and deletes both VMs.
+##      names it as custodian. Uploads evidence. An uncertain bootstrap
+##      outcome preserves the VM and its IAM for operator review.
 ##
 ## Operator follow-up after this workflow succeeds (explicit operator actions):
-##   - Move the reserved address to slot a:
-##     bash scripts/move-reserved-ip.sh --to <slot a VM> --to-zone us-west1-b --expect-digest <digest>
-##     (oauth-tee.femled.ai's A record already names the reserved address).
+##   - Verify the new lineage before moving the reserved address (GENESIS.md).
 ##   - Re-admit the new (broken-continuity) lineage with tenants (fresh admission
-##     envelopes) and add the new digest to authoritative-dns-tee
-##     EXTERNAL_TEE_RENEWERS so it can mint TLS.
-##   - Run scripts/promote-genesis.sh to promote active IAM and REVOKE the
-##     candidate window once the new TEE is steady-state, then decommission the
-##     old VM.
+##     envelopes). Retain the active WIF principal when reconciling old IAM.
 
 name: operator-genesis
 
@@ -73,7 +64,7 @@ on:
       ready_timeout_seconds:
         description: "How long to wait for the candidate VM HTTPS endpoint to become reachable"
         required: false
-        default: "240"
+        default: "900"
         type: string
       primary_zone:
         description: "Zone for replica slot a, the primary (us-west1-a for c4-standard-2 TDX)"
@@ -116,8 +107,12 @@ env:
 jobs:
   operator-genesis:
     name: operator-authorized broken-continuity re-genesis
+    environment: genesis
+    concurrency:
+      group: auth-broker-tee-custody
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - name: Checkout at exact commit
         uses: actions/checkout@v4
@@ -134,6 +129,11 @@ jobs:
       - name: Validate inputs and operator statement
         env:
           IMAGE_DIGEST: ${{ inputs.image_digest }}
+          IMAGE_REFERENCE: ${{ inputs.image_reference }}
+          READY_TIMEOUT: ${{ inputs.ready_timeout_seconds }}
+          SERVING_DIGEST: ${{ vars.FIRST_PRINCIPLES_TEE_EXPECTED_IMAGE_DIGEST }}
+          SERVING_LINEAGE: ${{ vars.SUCCESSOR_PREDECESSOR_LINEAGE_DIGEST }}
+          ACTIVATOR: ${{ vars.SUCCESSOR_ACTIVATION_SERVICE_ACCOUNT }}
           SOURCE_REVISION: ${{ inputs.source_revision }}
           OPERATOR_STATEMENT: ${{ inputs.operator_statement }}
         run: |
@@ -149,9 +149,22 @@ jobs:
             echo "::error::operator_statement must explicitly contain 'operator-authorized re-genesis'"
             exit 1
           fi
-          if [[ "${SOURCE_REVISION}" != "${{ github.sha }}" ]]; then
-            echo "::warning::source_revision (${SOURCE_REVISION}) does not match this workflow's checkout SHA (${{ github.sha }}); the candidate image must have been built from source_revision"
+          if [[ "${GITHUB_REF}" != refs/heads/master || "${SOURCE_REVISION}" != "${GITHUB_SHA}" ||
+                -n "${SERVING_DIGEST}" || -n "${SERVING_LINEAGE}" ||
+                "${ACTIVATOR}" != "auth-broker-activator@prod-femled-couple-router.iam.gserviceaccount.com" ||
+                "${IMAGE_REFERENCE}" != "${IMAGE_REGISTRY}/${GCP_PROJECT_ID}/${IMAGE_REPO}/${IMAGE_NAME}" ||
+                ! "${READY_TIMEOUT}" =~ ^[1-9][0-9]{1,3}$ ]]; then
+            echo "::error::Require an uninitialized broker, approved activator, exact master revision and numeric timeout"
+            exit 1
           fi
+
+      - name: Verify exact DNS admission before any WIF grants
+        env:
+          IMAGE_DIGEST: ${{ inputs.image_digest }}
+          DNS_TEE_EXPECTED_IMAGE_DIGEST: ${{ vars.DNS_TEE_EXPECTED_IMAGE_DIGEST }}
+          DNS_TEE_EXPECTED_LINEAGE_DIGEST: ${{ vars.DNS_TEE_EXPECTED_LINEAGE_DIGEST }}
+        run: |
+          node .github/scripts/verify-dns-admission.mjs "${IMAGE_DIGEST}" --genesis > dns-admission.json
 
       - name: Authenticate to GCP for VM provisioning
         id: gcp-auth
@@ -160,29 +173,26 @@ jobs:
           token_format: access_token
           workload_identity_provider: projects/125139120897/locations/global/workloadIdentityPools/gh-actions-pool/providers/github-oidc
           service_account: ${{ vars.SUCCESSOR_ACTIVATION_SERVICE_ACCOUNT }}
-          access_token_lifetime: 1800s
+          access_token_lifetime: 3600s
 
       - name: Setup gcloud
         uses: google-github-actions/setup-gcloud@v2
 
-      - name: Open genesis candidate WIF window
+      - uses: sigstore/cosign-installer@v3
+        with:
+          cosign-release: v2.6.6
+
+      - name: Verify the separate genesis build and refuse a parallel broker
         env:
           IMAGE_DIGEST: ${{ inputs.image_digest }}
         run: |
-          # The candidate binding set: secrets, artifact reader, project roles,
-          # the renewer signer and mint ledger needed to mint ephemeral TLS at
-          # boot. No governance key or capsule access: the genesis certificate is
-          # signed with a key generated in the candidate's enclave. Scoped to the
-          # exact image-digest principalSet; revoked by the failure-cleanup step,
-          # and kept as the active access after promotion.
-          node scripts/reconcile-candidate-resource-iam.mjs \
-            --operation grant --genesis \
-            --candidate-image-digest "${IMAGE_DIGEST}"
-          gcloud run jobs execute auth-broker-candidate-role-reconciler \
-            --project="${GCP_PROJECT_ID}" \
-            --region=us-west1 \
-            --wait \
-            --update-env-vars="RECONCILE_OPERATION=grant,CANDIDATE_IMAGE_DIGEST=${IMAGE_DIGEST}"
+          gcloud auth configure-docker us-west1-docker.pkg.dev --quiet
+          node .github/scripts/verify-successor-build.mjs --genesis "${IMAGE_DIGEST}" > verified-genesis.json
+          holder=$(gcloud compute addresses describe auth-broker-tee-oauth-ip \
+            --project="${GCP_PROJECT_ID}" --region=us-west1 --format='value(users[0])')
+          replicas=$(gcloud compute instances list --project="${GCP_PROJECT_ID}" \
+            --filter="name~'^auth-broker-tee-[ab]-'" --format='value(name)')
+          [[ -z "${holder}" && -z "${replicas}" ]] || { echo "::error::Broker already provisioned"; exit 1; }
 
       - name: Resolve replica VM names and check non-collision
         id: vm
@@ -203,14 +213,7 @@ jobs:
           short="${digest_hex:0:12}"
           vm_name="auth-broker-tee-a-${short}"
           custodian_name="auth-broker-tee-b-${short}"
-          for pair in "${vm_name}:${PRIMARY_ZONE}" "${custodian_name}:${CUSTODIAN_ZONE}"; do
-            if gcloud compute instances describe "${pair%%:*}" \
-                --project="${GCP_PROJECT_ID}" \
-                --zone="${pair##*:}" >/dev/null 2>&1; then
-              echo "::error::VM ${pair%%:*} already exists; delete it before re-running"
-              exit 1
-            fi
-          done
+          bash scripts/candidate-replicas.sh check "${IMAGE_DIGEST}"
           {
             echo "vm_name=${vm_name}"
             echo "custodian_name=${custodian_name}"
@@ -219,6 +222,16 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Replica slot a (primary): ${vm_name} in ${PRIMARY_ZONE}"
           echo "Replica slot b (custodian): ${custodian_name} in ${CUSTODIAN_ZONE}"
+
+      - name: Open genesis candidate WIF window
+        id: grant
+        env:
+          IMAGE_DIGEST: ${{ inputs.image_digest }}
+        run: |
+          node scripts/reconcile-candidate-resource-iam.mjs \
+            --operation grant --genesis --candidate-image-digest "${IMAGE_DIGEST}"
+          gcloud run jobs execute auth-broker-candidate-role-reconciler \
+            --project="${GCP_PROJECT_ID}" --region=us-west1 --wait --args="grant,${IMAGE_DIGEST}"
 
       - name: Provision inactive candidate VM
         id: provision
@@ -279,6 +292,7 @@ jobs:
             --service-account="auth-broker-tee@${GCP_PROJECT_ID}.iam.gserviceaccount.com" \
             --scopes=cloud-platform \
             --tags=auth-broker-tee,auth-broker-tee-replica \
+            --description="broker-run:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
             --shielded-secure-boot \
             --shielded-vtpm \
             --shielded-integrity-monitoring \
@@ -295,123 +309,50 @@ jobs:
           echo "candidate_ip=${ip}" >> "$GITHUB_OUTPUT"
           echo "Candidate VM IP: ${ip}"
 
-      - name: Wait for candidate VM HTTPS endpoint to become reachable
+      - name: Require verified GTS HTTPS and attested inactive status
         env:
           CANDIDATE_IP: ${{ steps.provision.outputs.candidate_ip }}
+          VM_NAME: ${{ steps.vm.outputs.vm_name }}
+          IMAGE_DIGEST: ${{ inputs.image_digest }}
           READY_TIMEOUT: ${{ inputs.ready_timeout_seconds }}
         run: |
           deadline=$(( $(date +%s) + READY_TIMEOUT ))
           while [[ $(date +%s) -lt ${deadline} ]]; do
-            status=$(curl -sk --max-time 8 -o /tmp/health.json -w '%{http_code}' \
-              "https://${CANDIDATE_IP}/health" || echo "000")
-            if [[ "${status}" == "200" ]]; then
-              echo "Candidate is healthy"
-              cat /tmp/health.json
-              break
+            if node .github/scripts/verify-broker-tls.mjs "${CANDIDATE_IP}" "${IMAGE_DIGEST}" inactive \
+                --instance "${VM_NAME}" > inactive-manifest.json; then
+              cat inactive-manifest.json
+              exit 0
             fi
-            echo "Candidate not ready yet (status=${status}); sleeping 10s"
             sleep 10
           done
-          if [[ "${status}" != "200" ]]; then
-            echo "::error::Candidate VM did not become reachable within ${READY_TIMEOUT}s"
-            exit 1
-          fi
-
-      - name: Fetch candidate inactive governance manifest
-        env:
-          CANDIDATE_IP: ${{ steps.provision.outputs.candidate_ip }}
-          IMAGE_DIGEST: ${{ inputs.image_digest }}
-        run: |
-          curl -fsSk --max-time 15 \
-            "https://${CANDIDATE_IP}/.well-known/femled-tee-governance.json" \
-            > inactive-manifest.json
-          jq -e '.payload.status == "inactive"' inactive-manifest.json \
-            || (echo "::error::Candidate is not inactive"; exit 1)
-          jq -e --arg digest "${IMAGE_DIGEST}" '.payload.imageDigest == $digest' inactive-manifest.json \
-            || (echo "::error::Candidate image digest mismatch"; exit 1)
-          echo "Candidate inactive manifest:"
-          jq '{status: .payload.status, imageDigest: .payload.imageDigest, governanceKeyId: .payload.governanceKeyId}' inactive-manifest.json
+          echo "::error::Candidate did not establish verified GTS HTTPS within ${READY_TIMEOUT}s"
+          exit 1
 
       - name: Build first-principles adjudication request
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          GH_HEAD_SHA: ${{ inputs.source_revision }}
-        run: |
-          # The candidate TEE adjudicates the diff that produced its own image.
-          node .github/scripts/create-first-principles-request.mjs first-principles-request.json
-          echo "Request preview:"
-          jq '{repository, headSha, eventName, workflowRunId, changedFileCount: (.changedFiles | length)}' first-principles-request.json
-
-      - name: Mint GitHub OIDC token for candidate TEE
-        id: oidc
-        env:
-          AUDIENCE: https://oauth-tee.femled.ai/first-principles
-        run: |
-          token_json=$(curl -fsS \
-            -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
-            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${AUDIENCE}")
-          token=$(echo "${token_json}" | jq -r .value)
-          if [[ -z "${token}" || "${token}" == "null" ]]; then
-            echo "::error::Failed to mint GitHub OIDC token"
-            exit 1
-          fi
-          {
-            echo "token<<EOF"
-            echo "${token}"
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
+        run: node .github/scripts/create-first-principles-request.mjs first-principles-request.json
 
       - name: Ask candidate TEE to adjudicate per its own first-principles
         env:
           CANDIDATE_IP: ${{ steps.provision.outputs.candidate_ip }}
-          OIDC_TOKEN: ${{ steps.oidc.outputs.token }}
+          IMAGE_DIGEST: ${{ inputs.image_digest }}
+          VM_NAME: ${{ steps.vm.outputs.vm_name }}
+        run: node .github/scripts/request-first-principles.mjs self-review
+
+      - name: Verify this inactive enclave's signed decision
+        env:
+          FIRST_PRINCIPLES_TEE_EXPECTED_IMAGE_DIGEST: ${{ inputs.image_digest }}
+          FIRST_PRINCIPLES_EXPECTED_PROMPT_DIGEST: ${{ vars.FIRST_PRINCIPLES_EXPECTED_PROMPT_DIGEST }}
         run: |
-          curl -fsSk --max-time 120 \
-            -X POST \
-            -H "Authorization: Bearer ${OIDC_TOKEN}" \
-            -H "Content-Type: application/json" \
-            --data-binary @first-principles-request.json \
-            "https://${CANDIDATE_IP}/first-principles/adjudicate" \
-            > first-principles-response.json
-          jq -e '.payload.decision == "APPROVE"' first-principles-response.json \
-            || (echo "::error::candidate TEE did not approve"; jq . first-principles-response.json; exit 1)
-          echo "Candidate adjudication: APPROVE"
+          node .github/scripts/verify-first-principles-adjudication.mjs \
+            --request first-principles-request.json --response first-principles-response.json --require-approve
 
       - name: POST genesis-bootstrap to candidate TEE
+        id: bootstrap
         env:
           CANDIDATE_IP: ${{ steps.provision.outputs.candidate_ip }}
-          AUDIENCE: https://oauth-tee.femled.ai/governance
-        run: |
-          # genesis-bootstrap requires this workflow's governance OIDC token.
-          token=$(curl -fsS \
-            -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
-            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${AUDIENCE}" | jq -r .value)
-          if [[ -z "${token}" || "${token}" == "null" ]]; then
-            echo "::error::Failed to mint GitHub OIDC token for genesis-bootstrap"
-            exit 1
-          fi
-          echo "::add-mask::${token}"
-          jq -n \
-            --slurpfile request first-principles-request.json \
-            --slurpfile response first-principles-response.json \
-            '{request: $request[0], response: $response[0]}' \
-            > genesis-bootstrap-body.json
-          status=$(curl -sk --max-time 60 \
-            -X POST \
-            -H "Content-Type: application/json" \
-            -H "Authorization: Bearer ${token}" \
-            --data-binary @genesis-bootstrap-body.json \
-            "https://${CANDIDATE_IP}/governance/genesis-bootstrap" \
-            --output genesis-bootstrap-response.json \
-            --write-out '%{http_code}')
-          if [[ "${status}" != "200" ]]; then
-            echo "::error::genesis-bootstrap failed (${status})"
-            cat genesis-bootstrap-response.json
-            exit 1
-          fi
-          jq -e '.status == "active"' genesis-bootstrap-response.json \
-            || (echo "::error::genesis-bootstrap did not return active"; jq . genesis-bootstrap-response.json; exit 1)
-          jq '{status, epoch: .manifest.epoch, lineageDigest: .manifest.lineageDigest, governanceKeyId: .manifest.governanceKeyId, authority}' genesis-bootstrap-response.json
+          IMAGE_DIGEST: ${{ inputs.image_digest }}
+          VM_NAME: ${{ steps.vm.outputs.vm_name }}
+        run: node .github/scripts/request-first-principles.mjs genesis-bootstrap
 
       - name: Verify candidate is active and report new endpoint
         env:
@@ -419,17 +360,9 @@ jobs:
           VM_NAME: ${{ steps.vm.outputs.vm_name }}
           IMAGE_DIGEST: ${{ inputs.image_digest }}
         run: |
-          curl -fsSk --max-time 15 \
-            "https://${CANDIDATE_IP}/.well-known/femled-tee-governance.json" \
-            > active-manifest.json
-          jq -e '.payload.status == "active"' active-manifest.json \
-            || (echo "::error::Candidate did not transition to active"; exit 1)
-          jq -e '.payload.epoch == 1' active-manifest.json \
-            || (echo "::error::Candidate epoch is not 1 after genesis"; exit 1)
-          jq -e --arg digest "${IMAGE_DIGEST}" '.payload.imageDigest == $digest' active-manifest.json \
-            || (echo "::error::Candidate image digest mismatch after genesis"; exit 1)
-          jq -e '.payload.replica.role == "primary"' active-manifest.json \
-            || (echo "::error::Candidate is not the primary replica"; exit 1)
+          node .github/scripts/verify-broker-tls.mjs "${CANDIDATE_IP}" "${IMAGE_DIGEST}" active \
+            --instance "${VM_NAME}" --lineage "$(jq -er .manifest.lineageDigest genesis-bootstrap-response.json)" > active-manifest.json
+          jq -e '.epoch == 1' active-manifest.json >/dev/null
 
       - name: Provision custodian replica VM
         env:
@@ -483,6 +416,7 @@ jobs:
             --service-account="auth-broker-tee@${GCP_PROJECT_ID}.iam.gserviceaccount.com" \
             --scopes=cloud-platform \
             --tags=auth-broker-tee,auth-broker-tee-replica \
+            --description="broker-run:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
             --shielded-secure-boot \
             --shielded-vtpm \
             --shielded-integrity-monitoring \
@@ -492,19 +426,18 @@ jobs:
       - name: Wait for the custodian to take custody
         env:
           CANDIDATE_IP: ${{ steps.provision.outputs.candidate_ip }}
+          IMAGE_DIGEST: ${{ inputs.image_digest }}
+          VM_NAME: ${{ steps.vm.outputs.vm_name }}
           CUSTODIAN_NAME: ${{ steps.vm.outputs.custodian_name }}
           READY_TIMEOUT: ${{ inputs.ready_timeout_seconds }}
         run: |
           deadline=$(( $(date +%s) + READY_TIMEOUT + 300 ))
           while [[ $(date +%s) -lt ${deadline} ]]; do
-            curl -sSk --max-time 15 \
-              "https://${CANDIDATE_IP}/.well-known/femled-tee-governance.json" \
-              > replica-manifest.json || true
-            if jq -e --arg custodian "${CUSTODIAN_NAME}" \
-                '.payload.replica.peer.instanceName == $custodian and .payload.replica.peer.role == "custodian"' \
-                replica-manifest.json >/dev/null 2>&1; then
+            if node .github/scripts/verify-broker-tls.mjs "${CANDIDATE_IP}" "${IMAGE_DIGEST}" active \
+                --instance "${VM_NAME}" --custodian "${CUSTODIAN_NAME}" \
+                --lineage "$(jq -er .lineageDigest active-manifest.json)" > replica-manifest.json; then
               echo "Custodian ${CUSTODIAN_NAME} holds custody"
-              jq '.payload.replica' replica-manifest.json
+              cat replica-manifest.json
               exit 0
             fi
             echo "Custodian has not taken custody yet; sleeping 15s"
@@ -528,54 +461,40 @@ jobs:
             echo "**Image digest:** \`${IMAGE_DIGEST}\`"
             echo ""
             echo "### Next operator steps (explicit, NOT automated)"
-            echo "1. Move the reserved address: \`bash scripts/move-reserved-ip.sh --to ${VM_NAME} --to-zone us-west1-b --expect-digest ${IMAGE_DIGEST}\`."
-            echo "2. Re-admit this broken-continuity lineage with tenants (fresh admission envelopes) and add \`${IMAGE_DIGEST}\` to authoritative-dns-tee EXTERNAL_TEE_RENEWERS so it can mint TLS."
-            echo "3. Once steady-state, run \`scripts/promote-genesis.sh --image-digest ${IMAGE_DIGEST}\` to promote active IAM and REVOKE the candidate window."
-            echo "4. Decommission the old VM once cutover is confirmed."
+            echo "Verify the new genesis, move the address with the expected holder and lineage pins, and explicitly re-admit the new lineage with tenants. Follow GENESIS.md for IAM reconciliation."
             echo ""
             echo "### Active manifest"
             echo "\`\`\`json"
-            jq '.payload | {status, epoch, imageDigest, governanceKeyId, lineageDigest, routePolicyStateDigest, replica}' replica-manifest.json
+            cat replica-manifest.json
             echo "\`\`\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload genesis evidence
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: operator-genesis-evidence
+          name: operator-genesis-evidence-${{ github.run_attempt }}
           path: |
+            dns-admission.json
+            verified-genesis.json
             inactive-manifest.json
             first-principles-request.json
             first-principles-response.json
-            genesis-bootstrap-body.json
+            first-principles-reviewer.json
             genesis-bootstrap-response.json
             active-manifest.json
             replica-manifest.json
           retention-days: 365
 
-      - name: Cleanup on failure (revoke candidate window + delete VMs)
-        if: failure()
+      - name: Clean up an unbootstrapped candidate owned by this run
+        if: failure() && (steps.grant.outcome == 'success' || steps.grant.outcome == 'failure') && steps.bootstrap.outcome == 'skipped'
         env:
           IMAGE_DIGEST: ${{ inputs.image_digest }}
-          PRIMARY_ZONE: ${{ inputs.primary_zone }}
-          VM_NAME: ${{ steps.vm.outputs.vm_name }}
-          CUSTODIAN_NAME: ${{ steps.vm.outputs.custodian_name }}
-          CUSTODIAN_ZONE: ${{ inputs.custodian_zone }}
         run: |
-          # A failed genesis must not leave a standing privileged candidate WIF
-          # window or inactive VMs that would block re-dispatch (the non-collision
-          # check) and bill. Best-effort revoke + delete.
+          bash scripts/candidate-replicas.sh cleanup "${IMAGE_DIGEST}"
+          gcloud run jobs execute auth-broker-candidate-role-reconciler \
+            --project="${GCP_PROJECT_ID}" --region=us-west1 --wait --args="revoke,${IMAGE_DIGEST}" \
+            || echo "::error::Check partial candidate project IAM revocation"
           node scripts/reconcile-candidate-resource-iam.mjs \
             --operation revoke --genesis \
-            --candidate-image-digest "${IMAGE_DIGEST}" || true
-          gcloud run jobs execute auth-broker-candidate-role-reconciler \
-            --project="${GCP_PROJECT_ID}" --region=us-west1 --wait \
-            --update-env-vars="RECONCILE_OPERATION=revoke,CANDIDATE_IMAGE_DIGEST=${IMAGE_DIGEST}" || true
-          if [[ -n "${VM_NAME}" ]]; then
-            gcloud compute instances delete "${VM_NAME}" \
-              --zone="${PRIMARY_ZONE}" --project="${GCP_PROJECT_ID}" --quiet || true
-          fi
-          if [[ -n "${CUSTODIAN_NAME}" ]]; then
-            gcloud compute instances delete "${CUSTODIAN_NAME}" \
-              --zone="${CUSTODIAN_ZONE}" --project="${GCP_PROJECT_ID}" --quiet || true
-          fi
+            --candidate-image-digest "${IMAGE_DIGEST}"

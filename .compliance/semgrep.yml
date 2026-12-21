@@ -24,7 +24,7 @@ rules:
   # launch policy.
   # -------------------------------------------------------------------------
   - id: no-console-of-token-like-identifier
-    pattern-regex: "\\bconsole\\.(?:log|error|warn|info|debug|dir|trace|table)\\([^;\\n]*\\b(?:access_token|refresh_token|id_token|hmac_secret|broker_api_key|api_key|payload|depositPayload|plaintext|ciphertext|deviceToken|githubAppJwt|appJwt|installationToken|signingKey|authKeyPem|certPem|keyPem|webhookSecret|privateKey|sharedSecret|sessionToken|sealedKey|authorization|bearer)\\b"
+    pattern-regex: "\\bconsole\\.(?:log|error|warn|info|debug|dir|trace|table)\\([^;\\n]*\\b(?:access_token|refresh_token|id_token|hmac_secret|broker_api_key|api_key|payload|depositPayload|plaintext|ciphertext|deviceToken|githubAppJwt|appJwt|installationToken|signingKey|authKeyPem|certPem|keyPem|webhookSecret|privateKey|sharedSecret|sessionToken|sealedKey|authorization|bearer|accountKey|externalAccountBinding|hmacKey|b64MacKey|leafKeyBuffer|leafKeyPem)\\b"
     message: |
       Forbidden: console output of an identifier that is likely a sensitive value.
       The TEE privacy guarantee depends on no token/secret/PII byte ever entering
@@ -89,14 +89,7 @@ rules:
     severity: ERROR
 
   # -------------------------------------------------------------------------
-  # No filesystem writes anywhere outside src/tls.js.
-  #
-  # The TEE is supposed to keep all secrets in encrypted memory or in
-  # Secret Manager; nothing should be written to disk. The src/tls.js
-  # exception exists in case future TLS code legitimately needs to stage
-  # cert/key bytes locally before persisting via Secret Manager. Today
-  # tls.js performs no fs writes -- the exclusion is a future-proofing
-  # carve-out, not a present need.
+  # No filesystem writes. TLS keys and GTS account credentials stay in memory.
   # -------------------------------------------------------------------------
   - id: no-fs-write
     pattern-either:
@@ -111,13 +104,8 @@ rules:
       - pattern: fs.promises.appendFile(...)
       - pattern: fsPromises.writeFile(...)
       - pattern: fsPromises.appendFile(...)
-    paths:
-      exclude:
-        - "src/tls.js"
     message: |
-      Forbidden: filesystem write outside src/tls.js. The TEE must not persist
-      data to disk -- secrets belong in Secret Manager (audit-logged, IAM-gated)
-      and in-flight state belongs in encrypted memory.
+      Forbidden: filesystem write. The TEE must never stage keys or state on disk.
     languages: [javascript]
     severity: ERROR
 

@@ -1,4 +1,6 @@
 terraform {
+  required_version = ">= 1.7.0" # non-destructive retirement via removed blocks
+
   required_providers {
     google = {
       source  = "hashicorp/google"
@@ -32,6 +34,11 @@ resource "google_project_service" "cloud_build" {
 
 resource "google_project_service" "secret_manager" {
   service            = "secretmanager.googleapis.com"
+  disable_on_destroy = false
+}
+
+resource "google_project_service" "public_ca" {
+  service            = "publicca.googleapis.com"
   disable_on_destroy = false
 }
 
@@ -121,10 +128,12 @@ resource "google_service_account" "auth_broker_vm" {
   display_name = "Auth Broker Confidential Space VM"
 }
 
-resource "google_project_iam_member" "broker_artifact_reader" {
-  project = var.project_id
-  role    = "roles/artifactregistry.reader"
-  member  = "serviceAccount:${google_service_account.auth_broker_vm.email}"
+resource "google_artifact_registry_repository_iam_member" "broker_artifact_reader" {
+  project    = var.project_id
+  location   = var.region
+  repository = google_artifact_registry_repository.auth_broker.repository_id
+  role       = "roles/artifactregistry.reader"
+  member     = "serviceAccount:${google_service_account.auth_broker_vm.email}"
 }
 
 resource "google_project_iam_member" "broker_log_writer" {
@@ -181,8 +190,7 @@ resource "google_iam_workload_identity_pool_provider" "attestation_verifier" {
   # Base conditions: workload runs on a STABLE Confidential Space image in the
   # right project, attached to the broker SA.
   #
-  # When var.enforce_signed_image_in_wif is true, the federated identity is
-  # only minted if the attestation token exposes an image signature whose
+  # The federated identity is only minted if the attestation exposes a signature whose
   # `signature_algorithm:key_id` matches our Cosign KMS key. This is the
   # property Confidential Space's signed-image flow exposes (see
   # https://cloud.google.com/confidential-computing/confidential-space/docs/reference/attestation-assertions
@@ -195,28 +203,26 @@ resource "google_iam_workload_identity_pool_provider" "attestation_verifier" {
   # than derived from the live KMS key. Rotating the signing key must be
   # an explicit Terraform diff, not an automatic follow-the-current-key
   # behavior.
-  attribute_condition = join(" && ", concat(
+  attribute_condition = join(" && ",
     [
       "assertion.swname == 'CONFIDENTIAL_SPACE'",
       "'STABLE' in assertion.submods.confidential_space.support_attributes",
       "assertion.submods.gce.project_id == '${var.project_id}'",
       "'${google_service_account.auth_broker_vm.email}' in assertion.google_service_accounts",
-    ],
-    var.enforce_signed_image_in_wif ? [
       # Accept either the current fingerprint OR (if set) the previous
       # one. The list is built from `local.accepted_image_signer_celset`
       # so adding/removing a fingerprint is a single Terraform diff with
       # no fragile string surgery here.
       "${local.accepted_image_signer_celset}.exists(fingerprint, fingerprint in assertion.submods.container.image_signatures.map(sig, sig.signature_algorithm + ':' + sig.key_id))",
-    ] : []
-  ))
+    ]
+  )
 
   depends_on = [google_project_service.sts]
 }
 
 # Dual-issuer WIF provider for Intel Trust Authority (ITA). Maps the exact same
 # `attribute.image_digest` principalSet as `attestation-verifier` (GCA), so all
-# per-secret, KMS, Vertex AI, and GCS IAM bindings work identically across both
+# per-secret, KMS, Vertex AI, and Public CA IAM bindings work identically across both
 # issuers while enabling C4 Granite Rapids Intel TDX instances verified directly
 # by Intel's attestation service.
 resource "google_iam_workload_identity_pool_provider" "attestation_verifier_ita" {
@@ -234,7 +240,7 @@ resource "google_iam_workload_identity_pool_provider" "attestation_verifier_ita"
     "attribute.image_digest" = "assertion.submods.container.image_digest"
   }
 
-  attribute_condition = join(" && ", concat(
+  attribute_condition = join(" && ",
     [
       "assertion.swname == 'CONFIDENTIAL_SPACE'",
       "'STABLE' in assertion.submods.confidential_space.support_attributes",
@@ -243,11 +249,9 @@ resource "google_iam_workload_identity_pool_provider" "attestation_verifier_ita"
       "assertion.tdx.attester_tcb_status == 'UpToDate'",
       "assertion.submods.gce.project_id == '${var.project_id}'",
       "'${google_service_account.auth_broker_vm.email}' in assertion.google_service_accounts",
-    ],
-    var.enforce_signed_image_in_wif ? [
       "${local.accepted_image_signer_celset}.exists(fingerprint, fingerprint in assertion.submods.container.image_signatures.map(sig, sig.signature_algorithm + ':' + sig.key_id))",
-    ] : []
-  ))
+    ]
+  )
 
   depends_on = [google_project_service.sts]
 }
@@ -269,7 +273,6 @@ locals {
     # TLS material lives ONLY in enclave memory and is minted fresh on every
     # boot (ephemeral -- no sealed capsule, no KMS wrap); plaintext TLS keys are
     # never stored in Secret Manager or GCS.
-    acme_account_key       = "auth-broker-tee-acme-account-key"
     github_app_id          = "femled-code-agent-github-app-id"
     github_app_private_key = "femled-code-agent-github-app-private-key"
     github_webhook_secret  = "github-org-webhook-secret"
@@ -283,9 +286,8 @@ locals {
 # ---------------------------------------------------------------------------
 # Per-secret IAM bindings for the WIF federated identity
 #
-# Each secret grants secretAccessor only to workloads whose attestation
-# token contains the expected container image digest. The operator cannot
-# grant access to a different image -- only the WIF provider controls this.
+# Keep one resource address per member across candidate promotion. A separate
+# candidate resource could revoke the same grant the new primary still needs.
 # ---------------------------------------------------------------------------
 locals {
   wif_principal = "principalSet://iam.googleapis.com/projects/${var.project_number}/locations/global/workloadIdentityPools/${google_iam_workload_identity_pool.auth_broker.workload_identity_pool_id}/attribute.image_digest/${var.container_image_digest}"
@@ -293,13 +295,13 @@ locals {
     for digest in var.candidate_image_digests :
     "principalSet://iam.googleapis.com/projects/${var.project_number}/locations/global/workloadIdentityPools/${google_iam_workload_identity_pool.auth_broker.workload_identity_pool_id}/attribute.image_digest/${digest}"
   ]
+  broker_wif_principals = toset(concat([local.wif_principal], local.candidate_wif_principals))
 
   secrets_needing_read = [
     local.secret_ids.google_client_id,
     local.secret_ids.google_client_secret,
     local.secret_ids.hmac_secret,
     local.secret_ids.broker_api_key,
-    local.secret_ids.acme_account_key,
     local.secret_ids.github_app_id,
     local.secret_ids.github_app_private_key,
     local.secret_ids.github_webhook_secret,
@@ -309,20 +311,8 @@ locals {
     local.secret_ids.apple_team_id,
   ]
 
-  secrets_needing_write = [
-    local.secret_ids.acme_account_key,
-  ]
-
-  candidate_secret_read_bindings = {
-    for pair in setproduct(local.secrets_needing_read, local.candidate_wif_principals) :
-    "${pair[0]}|${sha256(pair[1])}" => {
-      secret_id = pair[0]
-      member    = pair[1]
-    }
-  }
-
-  candidate_secret_write_bindings = {
-    for pair in setproduct(local.secrets_needing_write, local.candidate_wif_principals) :
+  secret_read_bindings = {
+    for pair in setproduct(local.secrets_needing_read, local.broker_wif_principals) :
     "${pair[0]}|${sha256(pair[1])}" => {
       secret_id = pair[0]
       member    = pair[1]
@@ -331,43 +321,14 @@ locals {
 }
 
 resource "google_secret_manager_secret_iam_member" "wif_read" {
-  for_each  = toset(local.secrets_needing_read)
-  secret_id = each.value
-  role      = "roles/secretmanager.secretAccessor"
-  member    = local.wif_principal
-}
-
-resource "google_secret_manager_secret_iam_member" "wif_write" {
-  for_each  = toset(local.secrets_needing_write)
-  secret_id = each.value
-  role      = "roles/secretmanager.secretVersionAdder"
-  member    = local.wif_principal
-}
-
-resource "google_secret_manager_secret_iam_member" "candidate_wif_read" {
-  for_each  = local.candidate_secret_read_bindings
+  for_each  = local.secret_read_bindings
   secret_id = each.value.secret_id
   role      = "roles/secretmanager.secretAccessor"
-  member    = each.value.member
-}
-
-resource "google_secret_manager_secret_iam_member" "candidate_wif_write" {
-  for_each  = local.candidate_secret_write_bindings
-  secret_id = each.value.secret_id
-  role      = "roles/secretmanager.secretVersionAdder"
   member    = each.value.member
 }
 
 resource "google_project_iam_member" "wif_vertex_ai_user" {
-  project = var.project_id
-  role    = "roles/aiplatform.user"
-  member  = local.wif_principal
-
-  depends_on = [google_project_service.aiplatform]
-}
-
-resource "google_project_iam_member" "candidate_wif_vertex_ai_user" {
-  for_each = toset(local.candidate_wif_principals)
+  for_each = local.broker_wif_principals
   project  = var.project_id
   role     = "roles/aiplatform.user"
   member   = each.value
@@ -376,39 +337,19 @@ resource "google_project_iam_member" "candidate_wif_vertex_ai_user" {
 }
 
 resource "google_project_iam_member" "wif_service_usage_consumer" {
-  project = var.project_id
-  role    = "roles/serviceusage.serviceUsageConsumer"
-  member  = local.wif_principal
-}
-
-resource "google_project_iam_member" "candidate_wif_service_usage_consumer" {
-  for_each = toset(local.candidate_wif_principals)
+  for_each = local.broker_wif_principals
   project  = var.project_id
   role     = "roles/serviceusage.serviceUsageConsumer"
   member   = each.value
 }
 
-resource "google_artifact_registry_repository_iam_member" "candidate_wif_artifact_reader" {
-  for_each   = toset(local.candidate_wif_principals)
-  project    = var.project_id
-  location   = var.region
-  repository = google_artifact_registry_repository.auth_broker.name
-  role       = "roles/artifactregistry.reader"
-  member     = each.value
-}
-
-# The successor activator script (scripts/activate-successor.mjs) calls the
-# Artifact Registry Docker manifest API directly to capture an OCI evidence
-# digest pinned to the candidate image, so the activator SA needs
-# artifactregistry.repositories.downloadArtifacts on this repo. Its existing
-# authBrokerSuccessorArtifactIam role only grants IAM management, not
-# manifest reads, which is why the candidate-WIF reader bindings above are
-# not sufficient -- those grant reader to the running candidate, not to the
-# activator that fetches the manifest on the candidate's behalf.
+# The VM launcher pulls the image. The activator supplies exact OCI evidence
+# for both successor review and genesis. Neither the broker WIF principal nor
+# the activator needs repository IAM mutation rights.
 resource "google_artifact_registry_repository_iam_member" "successor_activator_artifact_reader" {
   project    = var.project_id
   location   = var.region
-  repository = google_artifact_registry_repository.auth_broker.name
+  repository = google_artifact_registry_repository.auth_broker.repository_id
   role       = "roles/artifactregistry.reader"
   member     = "serviceAccount:${var.successor_activation_service_account_email}"
 }
@@ -416,14 +357,10 @@ resource "google_artifact_registry_repository_iam_member" "successor_activator_a
 # ---------------------------------------------------------------------------
 # Confidential VM (workflow-managed)
 #
-# The auth-broker-tee VM is no longer created by Terraform. The
-# build-and-attest workflow creates one ephemeral candidate VM per merge
-# (named `auth-broker-tee-candidate-<digest12>`) and the successor
-# activation flow promotes it; the static IP and Cloudflare A record that
-# Terraform used to manage are likewise driven by the workflow's DNS
-# update step. The `auth-broker-tee` compute SA, firewall rule, WIF pool,
-# secrets, and IAM bindings remain Terraform-managed; only the ephemeral
-# compute and DNS pointer moved out.
+# After signed-image approval and four-slot DNS admission, the activation
+# workflow creates a separate pair of inactive custody replicas. It moves
+# the reserved IP only to an active, attested GTS primary. The A record
+# stays in authoritative-dns-tee. Terraform manages no replica lifecycle.
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
@@ -492,11 +429,16 @@ output "wif_provider_ita" {
 # Per Google's best practices: "enable data access logs for IAM APIs"
 # to maintain a non-repudiable audit trail of all WIF token exchanges
 # and service account impersonation events.
+# These resources are authoritative per service in the shared project.
+# Preserve ADMIN_READ: STS ExchangeToken uses it for the broker's WIF flow.
 # ---------------------------------------------------------------------------
 resource "google_project_iam_audit_config" "sts_audit" {
   project = var.project_id
   service = "sts.googleapis.com"
 
+  audit_log_config {
+    log_type = "ADMIN_READ"
+  }
   audit_log_config {
     log_type = "DATA_READ"
   }
@@ -509,6 +451,9 @@ resource "google_project_iam_audit_config" "iam_audit" {
   project = var.project_id
   service = "iam.googleapis.com"
 
+  audit_log_config {
+    log_type = "ADMIN_READ"
+  }
   audit_log_config {
     log_type = "DATA_READ"
   }

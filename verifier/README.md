@@ -66,8 +66,9 @@ deployment:
 ./verifier
 ```
 
-The defaults are deliberately public values that match what the
-`auth-broker-tee` repo publishes; you do not need a secret to run this.
+The defaults are public. Cosign needs read access to the image and
+attestations in Artifact Registry. Configure a Docker credential helper
+for `us-west1-docker.pkg.dev` if anonymous reads are unavailable.
 
 The recommended invocation pins the rules digest the first time you
 verify, so any later weakening of `.compliance/` is caught:
@@ -104,11 +105,17 @@ accepted lineage instead of presenting a fresh parallel genesis:
 
 ```bash
 ./verifier \
+  --pinned-image-digest "$IMAGE" \
   --pinned-rules-digest sha256:... \
+  --pinned-governance-lineage-digest "$NEW_LINEAGE" \
   --pinned-predecessor-lineage-digest "$LINEAGE_DIGEST" \
   --require-successor-lineage \
   --min-governance-epoch 2
 ```
+
+Also verify public GTS HTTPS, the attested TLS fingerprint and the current
+custodian acknowledgment with `verify-broker-tls.mjs` as described in
+[VERIFICATION.md](../VERIFICATION.md#verify-gts-https-and-custody).
 
 **Strict by default.** As of 2026-05, the verifier requires every
 expected compliance check to be present in the predicate AND have
@@ -151,7 +158,7 @@ build production runbooks around it.
 | `--min-governance-epoch`   | `0`                                                                                  | If greater than zero, governance epoch must be at least this value.            |
 | `--expected-broker-sa`     | `auth-broker-tee@prod-femled-couple-router.iam.gserviceaccount.com`                  | SA that MUST appear in the attestation `google_service_accounts` claim.       |
 | `--expected-image-repo-regexp` | `^us-west1-docker\.pkg\.dev/prod-femled-couple-router/auth-broker/auth-broker-tee(:|@)` | Regex the running `image_reference` MUST match.                          |
-| `--allowed-env-override-keys` | `GCP_PROJECT_ID,GCP_PROJECT_NUMBER,REDIRECT_URI,GOOGLE_SCOPES,AUTH_BROKER_ROUTE_FIRESTORE_COLLECTION` | Keys allowed in `submods.container.env_override`. Mirrors Dockerfile.         |
+| `--allowed-env-override-keys` | `REPLICA_ROLE,REPLICA_PEER_URL,REPLICA_PEER_INSTANCE` | Replica settings allowed in `submods.container.env_override`. Mirrors Dockerfile. |
 | `--lax`                    | `false`                                                                              | DEPRECATED. Tolerates missing checks and `skipped` status. Removed 2026-11-01.|
 | `--oidc-issuer`            | `https://token.actions.githubusercontent.com`                                        | Sigstore OIDC issuer (Fulcio cert iss).                                       |
 | `--rekor-url`              | `https://rekor.sigstore.dev`                                                         | Rekor base URL (cosign uses this).                                            |

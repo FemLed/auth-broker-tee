@@ -22,6 +22,10 @@ on:
         description: "Run id of the build-and-attest run whose successor-activation-evidence to use"
         required: true
         type: string
+      activation_attempt:
+        description: "Attempt number that actually performed the handoff"
+        required: true
+        type: string
       stage:
         description: "finalize or abort"
         required: true
@@ -30,11 +34,11 @@ on:
           - finalize
           - abort
       candidate_ip:
-        description: "Successor candidate address (slot a); needed to fetch its proof or its decline"
+        description: "Successor candidate address (slot a); needed for signed decline before cutover"
         required: false
         type: string
       predecessor_ip:
-        description: "Predecessor address, if oauth-tee.femled.ai no longer resolves to it"
+        description: "Predecessor address after public GTS cutover (required for finalize)"
         required: false
         type: string
       expired:
@@ -55,6 +59,9 @@ permissions:
 jobs:
   recover:
     name: successor recovery
+    concurrency:
+      group: auth-broker-tee-custody
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -67,12 +74,19 @@ jobs:
       - name: Validate inputs and operator statement
         env:
           RUN_ID: ${{ inputs.activation_run_id }}
+          ATTEMPT: ${{ inputs.activation_attempt }}
+          STAGE: ${{ inputs.stage }}
+          EXPIRED: ${{ inputs.expired }}
           CANDIDATE_IP: ${{ inputs.candidate_ip }}
           PREDECESSOR_IP: ${{ inputs.predecessor_ip }}
           OPERATOR_STATEMENT: ${{ inputs.operator_statement }}
         run: |
-          if [[ ! "${RUN_ID}" =~ ^[0-9]+$ ]]; then
-            echo "::error::activation_run_id must be a run id"
+          if [[ ! "${RUN_ID}" =~ ^[0-9]+$ || ! "${ATTEMPT}" =~ ^[1-9][0-9]*$ || "${GITHUB_REF}" != refs/heads/master ]]; then
+            echo "::error::Select the exact push run and attempt from master"
+            exit 1
+          fi
+          if [[ "${STAGE}" == finalize && ( -z "${PREDECESSOR_IP}" || "${EXPIRED}" == true ) ]]; then
+            echo "::error::Finalize requires the predecessor IP and verified public cutover"
             exit 1
           fi
           for ip in "${CANDIDATE_IP}" "${PREDECESSOR_IP}"; do
@@ -96,14 +110,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ inputs.activation_run_id }}
+          ATTEMPT: ${{ inputs.activation_attempt }}
         run: |
-          gh run download "${RUN_ID}" --repo "${GITHUB_REPOSITORY}" --name successor-activation-evidence --dir evidence
-          offer=$(find evidence -name activation-offer-response.json -print -quit)
-          if [[ -z "${offer}" ]]; then
-            echo "::error::the run's evidence holds no activation offer"
-            exit 1
-          fi
-          echo "work_dir=$(dirname "${offer}")" >> "$GITHUB_OUTPUT"
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/attempts/${ATTEMPT}" |
+            jq -e '.event == "push" and .head_branch == "master" and .path == ".github/workflows/build-and-attest.yml"' >/dev/null
+          gh run download "${RUN_ID}" --repo "${GITHUB_REPOSITORY}" --name "successor-activation-evidence-${ATTEMPT}" --dir evidence
+          mapfile -t offers < <(find evidence -type f -name activation-offer-response.json)
+          [[ "${#offers[@]}" == 1 ]] || { echo "::error::Require one activation offer"; exit 1; }
+          work_dir="$(dirname "${offers[0]}")"
+          jq -e --arg run "${RUN_ID}" '.preapproval.payload.authorizedRunId == $run' \
+            "${work_dir}/preapprove-response.json" >/dev/null
+          echo "work_dir=${work_dir}" >> "$GITHUB_OUTPUT"
 
       - name: Recover
         env:
@@ -112,9 +129,12 @@ jobs:
           CANDIDATE_IP: ${{ inputs.candidate_ip }}
           PREDECESSOR_IP: ${{ inputs.predecessor_ip }}
           EXPIRED: ${{ inputs.expired }}
+          PREDECESSOR_LINEAGE_DIGEST: ${{ vars.SUCCESSOR_PREDECESSOR_LINEAGE_DIGEST }}
+          SUCCESSOR_LEGACY_TLS_FINGERPRINT: ${{ vars.SUCCESSOR_LEGACY_TLS_FINGERPRINT }}
         run: |
           # Each governance call mints its own OIDC token (id-token: write).
-          args=(--stage "${STAGE}" --work-dir "${WORK_DIR}")
+          set -euo pipefail
+          args=(--stage "${STAGE}" --work-dir "${WORK_DIR}" --pinned-predecessor-lineage-digest "${PREDECESSOR_LINEAGE_DIGEST}")
           [[ -n "${CANDIDATE_IP}" ]] && args+=(--candidate-ip "${CANDIDATE_IP}")
           [[ -n "${PREDECESSOR_IP}" ]] && args+=(--predecessor-ip "${PREDECESSOR_IP}")
           [[ "${STAGE}" == "abort" && "${EXPIRED}" == "true" ]] && args+=(--expired)
@@ -124,7 +144,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: successor-recovery-evidence
+          name: successor-recovery-evidence-${{ github.run_attempt }}
           path: |
             ${{ steps.evidence.outputs.work_dir }}
             recovery-report.json

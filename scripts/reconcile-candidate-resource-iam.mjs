@@ -1,19 +1,18 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
 
 export const PROJECT_ID = "prod-femled-couple-router";
 export const PROJECT_NUMBER = "125139120897";
 export const WIF_POOL_ID = "auth-broker-tee-pool";
 export const ARTIFACT_LOCATION = "us-west1";
 export const ARTIFACT_REPOSITORY = "auth-broker";
-export const AUTH_BROKER_IMAGE_REPOSITORY = "auth-broker-tee";
 
 export const SECRET_ACCESSOR_SECRETS = Object.freeze([
   "cloudflare-access-google-oauth-client-id",
   "cloudflare-access-google-oauth-client-secret",
   "auth-broker-hmac-secret",
   "broker-api-key",
-  "auth-broker-tee-acme-account-key",
   "femled-code-agent-github-app-id",
   "femled-code-agent-github-app-private-key",
   "github-org-webhook-secret",
@@ -22,27 +21,6 @@ export const SECRET_ACCESSOR_SECRETS = Object.freeze([
   "APNS_COACH_AUTH_KEY_ID",
   "APPLE_TEAM_ID",
 ]);
-
-export const SECRET_VERSION_ADDER_SECRETS = Object.freeze([
-  "auth-broker-tee-acme-account-key",
-]);
-
-// TLS is ephemeral: a candidate mints its own in-enclave cert at boot, so it
-// needs NO TLS-sealing KMS unwrap and NO TLS-capsule object grant. Plaintext
-// TLS keys are never stored in Secret Manager or GCS. The bucket that held the
-// retired governance capsules still holds the non-secret TLS mint ledger.
-export const CAPSULE_BUCKET = "prod-femled-couple-router-auth-broker-tee-governance-capsules";
-export const TLS_MINT_LOG_OBJECT = "tls/mint-log.v1.json";
-
-// Retired: governance is signed in enclave memory, so no candidate is granted
-// the KMS governance signer or the governance capsule objects. The names stay
-// exported so cleanup can strip bindings left by earlier images.
-export const GOVERNANCE_SIGNER_KMS_KEY = Object.freeze({
-  keyRing: "auth-broker-governance",
-  key: "governance-signer",
-  location: "us-west1",
-});
-export const CAPSULE_POINTER_OBJECT = "capsules/latest-pointer.json";
 
 export const RENEWER_SIGNER_KMS_KEY = Object.freeze({
   keyRing: "auth-broker-acme-renewer",
@@ -83,7 +61,7 @@ export function candidateWifPrincipal(candidateImageDigest) {
   return `principalSet://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${WIF_POOL_ID}/attribute.image_digest/${candidateImageDigest}`;
 }
 
-export function buildIamOperations({ operation, candidateImageDigest, genesis = false }) {
+export function buildIamOperations({ operation, candidateImageDigest }) {
   if (!VALID_OPERATIONS.has(operation)) {
     throw new Error("operation must be grant or revoke");
   }
@@ -91,11 +69,7 @@ export function buildIamOperations({ operation, candidateImageDigest, genesis = 
   const secretCommand = operation === "grant"
     ? "add-iam-policy-binding"
     : "remove-iam-policy-binding";
-  const artifactCommand = operation === "grant"
-    ? "add-iam-policy-binding"
-    : "remove-iam-policy-binding";
-
-  const operations = [
+  return [
     ...SECRET_ACCESSOR_SECRETS.map((secret) => ({
       kind: "secret",
       resource: secret,
@@ -107,64 +81,15 @@ export function buildIamOperations({ operation, candidateImageDigest, genesis = 
         `--project=${PROJECT_ID}`,
         `--member=${member}`,
         "--role=roles/secretmanager.secretAccessor",
+        "--condition=None",
         "--quiet",
       ],
     })),
-    ...SECRET_VERSION_ADDER_SECRETS.map((secret) => ({
-      kind: "secret",
-      resource: secret,
-      role: "roles/secretmanager.secretVersionAdder",
-      command: [
-        "secrets",
-        secretCommand,
-        secret,
-        `--project=${PROJECT_ID}`,
-        `--member=${member}`,
-        "--role=roles/secretmanager.secretVersionAdder",
-        "--quiet",
-      ],
-    })),
-    {
-      kind: "artifactRepository",
-      resource: `${PROJECT_ID}/${ARTIFACT_LOCATION}/${ARTIFACT_REPOSITORY}`,
-      role: "roles/artifactregistry.reader",
-      command: [
-        "artifacts",
-        "repositories",
-        artifactCommand,
-        ARTIFACT_REPOSITORY,
-        `--project=${PROJECT_ID}`,
-        `--location=${ARTIFACT_LOCATION}`,
-        `--member=${member}`,
-        "--role=roles/artifactregistry.reader",
-        "--quiet",
-      ],
-    },
-    // Ephemeral TLS: EVERY candidate (successor or genesis) mints its own
-    // in-enclave cert at boot, so it needs the renewer-governance-signer to sign
-    // the DNS-01 renewer envelope to authoritative-dns-tee, and write access to
-    // the non-secret mint ledger that keeps reboots under the Let's Encrypt limit.
+    // DNS-01 still needs the renewer signer. The constrained project-role
+    // reconciler supplies Public CA access. No account secret or bucket IAM.
     kmsKeyGrant(RENEWER_SIGNER_KMS_KEY, "roles/cloudkms.signerVerifier", secretCommand, member),
     kmsKeyGrant(RENEWER_SIGNER_KMS_KEY, "roles/cloudkms.viewer", secretCommand, member),
-    {
-      kind: "bucket",
-      resource: `${CAPSULE_BUCKET}/${TLS_MINT_LOG_OBJECT}`,
-      role: "roles/storage.objectAdmin",
-      command: [
-        "storage", "buckets", secretCommand, `gs://${CAPSULE_BUCKET}`,
-        `--member=${member}`,
-        "--role=roles/storage.objectAdmin",
-        `--condition=expression=resource.name.endsWith("/objects/${TLS_MINT_LOG_OBJECT}"),title=TLS mint ledger object only (candidate)`,
-        "--quiet",
-      ],
-    },
   ];
-
-  // A genesis candidate needs nothing more than a successor: both sign
-  // governance with a key generated in their own enclave. --genesis is accepted
-  // so existing callers keep working.
-  void genesis;
-  return operations;
 }
 
 function kmsKeyGrant(keySpec, role, command, member) {
@@ -190,9 +115,9 @@ export function isSha256Digest(value) {
 }
 
 function runGcloud(args) {
-  const result = spawnSync("gcloud", args, { encoding: "utf8" });
+  const result = spawnSync("gcloud", args, { encoding: "utf8", timeout: 60_000, stdio: "ignore" });
   if (result.status !== 0) {
-    throw new Error(`gcloud ${args.join(" ")} failed: ${result.stderr || result.stdout}`);
+    throw new Error(`gcloud ${args[0]} IAM reconciliation failed`);
   }
 }
 
@@ -201,7 +126,7 @@ function usage() {
   --genesis  accepted for compatibility; a genesis candidate gets the same bindings as a successor (no governance key or capsule access).`;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     const options = parseArgs();
     if (options.help) {
@@ -219,7 +144,16 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       operations: operations.map(({ command, ...summary }) => summary),
     };
     if (!options.dryRun) {
-      for (const op of operations) runGcloud(op.command);
+      const failures = [];
+      for (const op of operations) {
+        try {
+          runGcloud(op.command);
+        } catch (error) {
+          if (options.operation === "grant") throw error;
+          failures.push(`${op.resource} (${op.role})`);
+        }
+      }
+      if (failures.length) throw new Error(`Check candidate IAM removal for: ${failures.join(", ")}`);
     }
     console.log(JSON.stringify(report, null, 2));
   } catch (error) {

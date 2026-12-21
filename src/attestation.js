@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import http from "node:http";
-import { jsonResponse } from "./http-helpers.js";
+import { jsonResponse, readBoundedText } from "./http-helpers.js";
 import { recordAttestationRefresh } from "./governance-monitor.js";
 
 const ATTESTATION_AUDIENCE = "https://oauth-tee.femled.ai";
@@ -164,7 +164,7 @@ let defaultCustomTokenInFlight = null;
 
 function isTransientLauncherError(err) {
   const msg = String(err?.message || "");
-  return /Launcher returned (429|5\d\d):|status code 429|Too many requests/i.test(msg);
+  return /Launcher returned (429|5\d\d)\b|status code 429|Too many requests/i.test(msg);
 }
 
 export async function retryLauncherCall(fn, {
@@ -187,6 +187,15 @@ export async function retryLauncherCall(fn, {
   throw lastError;
 }
 
+// An interrupted response must settle the request so a failed launcher call
+// cannot leave WIF, DNS-01 or a readiness check waiting indefinitely.
+async function readLauncherResponse(response) {
+  const token = await readBoundedText(response, 128 * 1024);
+  if (response.statusCode !== 200) throw new Error(`Launcher returned ${response.statusCode}`);
+  if (!token?.trim()) throw new Error("Invalid launcher response");
+  return token.trim();
+}
+
 function requestDefaultAttestationTokenOnce({ socketPath, endpointPath }) {
   return new Promise((resolve, reject) => {
     const request = http.request(
@@ -194,18 +203,9 @@ function requestDefaultAttestationTokenOnce({ socketPath, endpointPath }) {
         socketPath,
         path: endpointPath,
         method: "GET",
+        signal: AbortSignal.timeout(30_000),
       },
-      (response) => {
-        let data = "";
-        response.on("data", (chunk) => (data += chunk));
-        response.on("end", () => {
-          if (response.statusCode === 200) {
-            resolve(data.trim());
-          } else {
-            reject(new Error(`Launcher returned ${response.statusCode}: ${data}`));
-          }
-        });
-      },
+      (response) => readLauncherResponse(response).then(resolve, reject),
     );
 
     request.on("error", (err) => reject(err));
@@ -237,23 +237,14 @@ function requestAttestationTokenOnce(nonces, { audience, socketPath, endpointPat
       socketPath,
       path: endpointPath,
       method: "POST",
+      signal: AbortSignal.timeout(30_000),
       headers: {
         "Content-Type": "application/json",
         "Content-Length": Buffer.byteLength(body),
       },
     };
 
-    const request = http.request(options, (response) => {
-      let data = "";
-      response.on("data", (chunk) => (data += chunk));
-      response.on("end", () => {
-        if (response.statusCode === 200) {
-          resolve(data.trim());
-        } else {
-          reject(new Error(`Launcher returned ${response.statusCode}: ${data}`));
-        }
-      });
-    });
+    const request = http.request(options, (response) => readLauncherResponse(response).then(resolve, reject));
 
     request.on("error", (err) => reject(err));
     request.write(body);

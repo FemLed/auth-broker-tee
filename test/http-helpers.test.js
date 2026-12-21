@@ -1,6 +1,20 @@
 import assert from "node:assert/strict";
+import { Readable } from "node:stream";
 import { test } from "node:test";
-import { parseRequestUrl } from "../src/http-helpers.js";
+import { parseRequestUrl, readBoundedJson, readBoundedText } from "../src/http-helpers.js";
+
+test("bounded readers count UTF-8 bytes across Fetch, binary and text stream chunks", async () => {
+  const text = '{"value":"👋"}';
+  const bytes = Buffer.from(text);
+  for (const input of [
+    () => new Response(text),
+    () => Readable.from([bytes.subarray(0, 11), bytes.subarray(11)]),
+    () => Readable.from([text]),
+  ]) {
+    assert.deepEqual(await readBoundedJson(input(), bytes.length), { value: "👋" });
+    assert.equal(await readBoundedText(input(), bytes.length - 1), null);
+  }
+});
 
 function fakeReq(url, host) {
   return { url, headers: host === undefined ? {} : { host } };
@@ -16,7 +30,7 @@ test("parseRequestUrl parses a normal request", () => {
 // that are legal HTTP header values but invalid URL authorities; `new URL`
 // throws on them, and inside the async request handler that throw became an
 // unhandled rejection that killed the process (each crash-reboot re-minted
-// TLS and burned a Let's Encrypt issuance). parseRequestUrl must swallow the
+// TLS and consumed an ACME order). parseRequestUrl must swallow the
 // parse failure and return null so the handler can answer 400 instead.
 test("parseRequestUrl returns null (does not throw) on scanner-style Host headers", () => {
   const hostileHosts = [

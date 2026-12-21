@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import http from "node:http";
 import { Readable } from "node:stream";
 import test from "node:test";
 import { canonicalStringify, sha256Digest } from "../src/canonical-json.js";
@@ -13,6 +15,12 @@ import {
   verifyLineage,
 } from "../src/governance-certificates.js";
 import { getWifAccessToken } from "../src/gcp-auth.js";
+import { BROKER_IMAGE_REPOSITORY } from "../src/broker-image.js";
+import {
+  getTenantApiRoute, initializeRouteRegistry, ROUTE_BUNDLE_SCHEMA, ROUTE_DOCUMENT_SCHEMA,
+  setAcceptedRouteRecorder, TENANT_API_ROUTE_SCHEMA,
+} from "../src/route-registry.js";
+import { brokerImageFixture } from "./broker-image-fixture.js";
 import {
   GOVERNANCE_CRITICAL_SOURCE_FILES,
   inspectCandidateImageEvidence,
@@ -30,6 +38,7 @@ import {
   issueSelfHealingProposal,
   issueTenantAdmissionCertificate,
   mayServePath,
+  recordAcceptedRouteVersion,
   recordGenesisSelfAdjudication,
   verifyTenantAdmissionEnvelope,
   resetGovernanceForTests,
@@ -77,6 +86,7 @@ import {
   handleActivationOffer,
   handleGenesisBootstrap,
   handleGovernanceChallenge,
+  handleGovernanceManifest,
   handleGovernancePreapproval,
   handleTenantAdmission,
   resetGovernanceRouteSecurityForTests,
@@ -348,7 +358,7 @@ test("inactive candidates and retired predecessors cannot serve privileged route
 test("genesis bootstrap accepts only an approval this TEE produced and recorded for its own genesis", async () => {
   resetGovernanceForTests(null);
   resetGovernanceMonitorForTests();
-  await withMockedImageProvenance({ sourceRevision: "b".repeat(40) }, async () => {
+  await withMockedImageProvenance({ sourceRevision: "b".repeat(40) }, async (image) => {
     const current = initializeGovernance();
     const request = genesisBootstrapRequest(current.imageDigest);
     const response = genesisBootstrapResponse(request, {
@@ -365,6 +375,7 @@ test("genesis bootstrap accepts only an approval this TEE produced and recorded 
 
     assert.equal(recordGenesisSelfAdjudication({ payloadDigest: response.payloadDigest, expiresAt: response.payload.expiresAt }), true);
     const manifest = await bootstrapGenesisFromAttestedApproval({
+      ...image,
       request,
       response,
       verifyAttestation: selfBootstrapAttestation(current.imageDigest),
@@ -421,7 +432,7 @@ test("genesis bootstrap allows operator-authorized self-attested re-genesis", as
   // not an external reviewer.
   resetGovernanceForTests(null);
   resetGovernanceMonitorForTests();
-  await withMockedImageProvenance({ sourceRevision: "b".repeat(40) }, async () => {
+  await withMockedImageProvenance({ sourceRevision: "b".repeat(40) }, async (image) => {
     const current = initializeGovernance();
     const request = genesisBootstrapRequest(current.imageDigest);
     const response = genesisBootstrapResponse(request, {
@@ -430,6 +441,7 @@ test("genesis bootstrap allows operator-authorized self-attested re-genesis", as
     });
     recordGenesisSelfAdjudication({ payloadDigest: response.payloadDigest, expiresAt: response.payload.expiresAt });
     const manifest = await bootstrapGenesisFromAttestedApproval({
+      ...image,
       request,
       response,
       verifyAttestation: selfBootstrapAttestation(current.imageDigest),
@@ -440,51 +452,25 @@ test("genesis bootstrap allows operator-authorized self-attested re-genesis", as
   });
 });
 
-test("genesis bootstrap verifies fetched image manifest and config digests", async () => {
+test("genesis verifies OCI bytes against the running digest without registry access", async () => {
   resetGovernanceForTests(null);
   resetGovernanceMonitorForTests();
-  const manifest = {
-    schemaVersion: 2,
-    config: { digest: digestOf('config') },
-  };
-  const manifestText = JSON.stringify(manifest);
-  process.env.TEE_LOCAL_IMAGE_DIGEST = sha256Digest(manifestText);
-  process.env.TEE_LOCAL_IMAGE_REFERENCE = "registry.example/repo/image:bbbbbbbbbbbb";
-  const current = initializeGovernance();
-  const request = genesisBootstrapRequest(current.imageDigest);
-  const response = genesisBootstrapResponse(request, {
-    decision: "APPROVE",
-    expiresAt: new Date(Date.now() + 60_000).toISOString(),
-  });
-  recordGenesisSelfAdjudication({ payloadDigest: response.payloadDigest, expiresAt: response.payload.expiresAt });
-  const originalFetch = globalThis.fetch;
-  const configText = JSON.stringify({
-    config: {
-      Labels: {
-        "org.opencontainers.image.revision": "b".repeat(40),
-      },
-    },
-  });
-  try {
-    globalThis.fetch = async (url) => {
-      if (String(url).includes("/manifests/")) {
-        return new Response(manifestText, { status: 200 });
-      }
-      if (String(url).includes("/blobs/")) {
-        return new Response(configText, { status: 200 });
-      }
-      return new Response("not found", { status: 404 });
-    };
-    await assert.rejects(() => bootstrapGenesisFromAttestedApproval({
-      request,
-      response,
+  await withMockedImageProvenance({ sourceRevision: "b".repeat(40) }, async (image) => {
+    const current = initializeGovernance();
+    const request = genesisBootstrapRequest(current.imageDigest);
+    const response = genesisBootstrapResponse(request, {
+      decision: "APPROVE", expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    recordGenesisSelfAdjudication({ payloadDigest: response.payloadDigest, expiresAt: response.payload.expiresAt });
+    const bootstrap = (extra) => bootstrapGenesisFromAttestedApproval({
+      ...image, ...extra, request, response,
       verifyAttestation: selfBootstrapAttestation(current.imageDigest),
-    }), /config digest mismatch/);
-  } finally {
-    globalThis.fetch = originalFetch;
-    delete process.env.TEE_LOCAL_IMAGE_DIGEST;
-    delete process.env.TEE_LOCAL_IMAGE_REFERENCE;
-  }
+    });
+    await assert.rejects(bootstrap({ manifestText: image.manifestText + " " }), /manifest digest mismatch/);
+    await assert.rejects(bootstrap({ configText: image.configText + " " }), /config digest mismatch/);
+    await assert.rejects(bootstrap({ now: new Date(response.payload.expiresAt) }), /expired/);
+    assert.equal(current.status, "inactive");
+  });
 });
 
 test("genesis bootstrap never sends WIF tokens to arbitrary pkg.dev-like hosts", async () => {
@@ -505,15 +491,12 @@ test("genesis bootstrap never sends WIF tokens to arbitrary pkg.dev-like hosts",
   recordGenesisSelfAdjudication({ payloadDigest: response.payloadDigest, expiresAt: response.payload.expiresAt });
   const originalFetch = globalThis.fetch;
   try {
-    globalThis.fetch = async (_url, options = {}) => {
-      assert.equal(options.headers?.Authorization, undefined);
-      return new Response("not found", { status: 404 });
-    };
+    globalThis.fetch = async () => assert.fail("Unapproved image must fail before contacting any registry");
     await assert.rejects(() => bootstrapGenesisFromAttestedApproval({
       request,
       response,
       verifyAttestation: selfBootstrapAttestation(current.imageDigest),
-    }), /fetch running image manifest/);
+    }), /Unexpected running image reference/);
   } finally {
     globalThis.fetch = originalFetch;
     delete process.env.TEE_LOCAL_IMAGE_DIGEST;
@@ -574,6 +557,64 @@ test("activation signs successor, transfers state, and retires predecessor", asy
   const finalized = await finalizeActivation({ activationProof: candidateManifest.activationProof });
   assert.equal(finalized.status, "retired");
   assert.equal(getGovernanceState().status, "retired");
+});
+
+test("the successor must load the predecessor's admitted routes before reporting cutover readiness", async (t) => {
+  const { candidateState, activationNonce, completeRequest, candidateReadiness } = await pendingActivation();
+  const tenantKeys = createInMemoryGovernanceKeyMaterial();
+  const request = tenantAdmissionRequest({ tenantKeys });
+  const admissionEnvelope = await issueTenantAdmissionCertificate(request);
+  const payload = {
+    schema: TENANT_API_ROUTE_SCHEMA, tenant: request.tenant, version: request.minRouteVersion,
+    apiHost: request.allowedApiHosts[0], appHost: request.allowedAppHosts[0],
+    allowedBrokerAudiences: request.allowedBrokerAudiences, issuedAt: new Date().toISOString(),
+    expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+  };
+  const routeEnvelope = {
+    payload, payloadDigest: sha256Digest(canonicalStringify(payload)),
+    signature: { alg: "Ed25519", keyId: tenantKeys.governanceKeyId, sig: tenantKeys.sign(payload) },
+  };
+  const options = {
+    deployBundle: { schema: ROUTE_BUNDLE_SCHEMA, routes: [] },
+    routeDocuments: [{
+      schema: ROUTE_DOCUMENT_SCHEMA, admissionEnvelope, routeEnvelope,
+      sourceLegacyCoupleDigest: null, updatedAt: payload.issuedAt,
+    }],
+    verifyAdmission: verifyTenantAdmissionEnvelope, ignoreInvalidRouteDocuments: true,
+  };
+  setAcceptedRouteRecorder(recordAcceptedRouteVersion);
+  t.after(async () => {
+    setAcceptedRouteRecorder(null);
+    await initializeRouteRegistry({ ...options, routeDocuments: [] });
+    resetGovernanceForTests();
+  });
+  await initializeRouteRegistry(options);
+  assert.equal(getTenantApiRoute(request.tenant).payloadDigest, routeEnvelope.payloadDigest);
+  const before = buildGovernanceManifestPayload();
+  assert.equal(before.tenantRoutesReady, true);
+  const bundle = await completeActivation({ ...completeRequest, candidateReadiness });
+  resetGovernanceForTests(candidateState);
+  await initializeRouteRegistry({ ...options, skipTenantRouteDocuments: true });
+  assert.equal(buildGovernanceManifestPayload().tenantRoutesReady, false);
+  const applied = await applyActivationBundle({ ...bundle, activationNonce });
+  assert.equal(applied.epoch, 2);
+  assert.equal(applied.routePolicyStateDigest, before.routePolicyStateDigest);
+  assert.equal(applied.tenantRoutesReady, false);
+
+  // A failed admission can leave the raw document digest unchanged.
+  await initializeRouteRegistry({ ...options, verifyAdmission() { throw new Error("rejected"); } });
+  const rejected = buildGovernanceManifestPayload();
+  assert.equal(rejected.routeBundleDigest, before.routeBundleDigest);
+  assert.equal(rejected.tenantRoutesReady, false);
+  assert.equal(getTenantApiRoute(request.tenant), null);
+  await initializeRouteRegistry(options);
+  const ready = buildGovernanceManifestPayload();
+  assert.equal(ready.tenantRoutesReady, true);
+  for (const key of ["routeTrustAnchorsDigest", "routeBundleDigest", "routePolicyStateDigest"]) {
+    assert.equal(ready[key], before[key]);
+  }
+  assert.equal(getTenantApiRoute(request.tenant).admission.governanceEpoch, 1);
+  assert.ok(!JSON.stringify(ready).includes(request.tenant));
 });
 
 test("activation refuses successor when final Gemini arbitration requests changes", async () => {
@@ -1125,6 +1166,43 @@ test("finalize, decline, abort and proof accept the successor-recovery workflow;
   await handleActivationComplete(recoveryRequest({}), complete);
   assert.equal(complete.statusCode, 401);
   resetGovernanceRouteSecurityForTests();
+});
+
+test("ordinary and TLS-bound manifests keep the attested snapshot across supervisor updates", async (t) => {
+  resetGovernanceForTests();
+  resetGovernanceMonitorForTests();
+  const { modelPolicySupervisor } = initializeGovernance({ mode: "genesis" });
+  let launcher, release;
+  t.mock.method(http, "request", (options, respond) => {
+    assert.equal(options.socketPath, "/run/container_launcher/teeserver.sock");
+    const req = new EventEmitter();
+    req.write = (body) => { launcher = JSON.parse(body); };
+    req.end = () => {
+      release = () => respond(Object.assign(Readable.from(["test-token"]), { statusCode: 200 }));
+    };
+    return req;
+  });
+  const origin = "https://oauth-tee.femled.ai";
+  const fingerprint = Array(32).fill("AB").join(":");
+  for (const challenge of [null, "a".repeat(43)]) {
+    const previous = modelPolicySupervisor.lastEvaluationAt;
+    const res = createMockResponse();
+    const response = handleGovernanceManifest({
+      method: "GET",
+      url: `/.well-known/femled-tee-governance.json${challenge ? `?tlsChallenge=${challenge}` : ""}`,
+      socket: { getX509Certificate: () => ({ fingerprint256: fingerprint }) },
+    }, res);
+    assert.equal(launcher.audience, challenge ? `${origin}/tls-readiness` : origin);
+    modelPolicySupervisor.lastEvaluationAt = challenge ? "2026-12-21T12:01:00Z" : "2026-12-21T12:00:00Z";
+    release();
+    await response;
+    assert.equal(res.statusCode, 200);
+    const { payload, payloadDigest } = JSON.parse(res.body);
+    assert.deepEqual(launcher.nonces, [payloadDigest]);
+    assert.equal(sha256Digest(canonicalStringify(payload)), payloadDigest);
+    assert.equal(payload.selfHealing.modelPolicySupervisor.lastEvaluationAt, previous);
+    assert.deepEqual(payload.tlsProof, challenge ? { challenge, fingerprint } : undefined);
+  }
 });
 
 test("self-healing proposals are signed telemetry, not activation authority", async () => {
@@ -2079,8 +2157,11 @@ test("governance preapproval challenge is request-bound, actor-bound, expiring, 
   const baseNow = new Date("2026-05-05T00:00:00Z");
   setGovernanceRouteNowForTests(() => baseNow);
   setGovernanceOidcVerifierForTests(mockGovernanceOidcVerifier);
+  const image = brokerImageFixture("a".repeat(40));
+  const imageDigest = image.manifestDigest;
   const preapprovalRequest = {
-    candidateImageDigest: IMAGE_DIGEST,
+    candidateImageDigest: imageDigest, candidateImageReference: `${BROKER_IMAGE_REPOSITORY}@${imageDigest}`,
+    ...image,
     sourceBundle: preapprovalSourceBundle(),
   };
   const requestDigest = digestOf(preapprovalRequest);
@@ -2449,7 +2530,7 @@ function strongerCatalogCandidate() {
 function genesisBootstrapRequest(targetImageDigest) {
   return {
     repository: "FemLed/auth-broker-tee",
-    eventName: "push",
+    eventName: "workflow_dispatch",
     headSha: "b".repeat(40),
     workflowRunId: "123",
     changedFiles: ["GENESIS_BOOTSTRAP.md"],
@@ -2549,32 +2630,13 @@ function selfBootstrapAttestation(imageDigest) {
 }
 
 async function withMockedImageProvenance({ sourceRevision }, fn) {
-  const configText = JSON.stringify({
-    config: {
-      Labels: {
-        "org.opencontainers.image.revision": sourceRevision,
-      },
-    },
-  });
-  const configDigest = sha256Digest(configText);
-  const manifestText = JSON.stringify({
-    schemaVersion: 2,
-    config: { digest: configDigest },
-  });
+  const { manifestText, configText } = brokerImageFixture(sourceRevision);
   const originalFetch = globalThis.fetch;
   process.env.TEE_LOCAL_IMAGE_DIGEST = sha256Digest(manifestText);
-  process.env.TEE_LOCAL_IMAGE_REFERENCE = `registry.example/repo/image:${sourceRevision.slice(0, 12)}`;
+  process.env.TEE_LOCAL_IMAGE_REFERENCE = `${BROKER_IMAGE_REPOSITORY}@${process.env.TEE_LOCAL_IMAGE_DIGEST}`;
   try {
-    globalThis.fetch = async (url) => {
-      if (String(url).includes("/manifests/")) {
-        return new Response(manifestText, { status: 200 });
-      }
-      if (String(url).includes("/blobs/")) {
-        return new Response(configText, { status: 200 });
-      }
-      return new Response("not found", { status: 404 });
-    };
-    return await fn();
+    globalThis.fetch = async () => assert.fail("Genesis evidence needs no registry credential");
+    return await fn({ manifestText, configText });
   } finally {
     globalThis.fetch = originalFetch;
     delete process.env.TEE_LOCAL_IMAGE_DIGEST;

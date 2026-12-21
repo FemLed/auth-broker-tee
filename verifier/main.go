@@ -132,7 +132,6 @@ var expectedComplianceChecks = []string{
 // the workload operator inject at launch. Anything else in
 // `submods.container.env_override` is a sign of operator tampering.
 var defaultAllowedEnvOverrideKeys = []string{
-	"ACME_RENEWER_DRY_RUN",
 	"REPLICA_ROLE",
 	"REPLICA_PEER_URL",
 	"REPLICA_PEER_INSTANCE",
@@ -894,7 +893,12 @@ func cosignVerifyAttestation(ctx context.Context, cfg *config, imageRef, imageDi
 func runCosign(ctx context.Context, bin string, args []string) (string, error) {
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Env = append(os.Environ(), "COSIGN_EXPERIMENTAL=1")
-	out, err := cmd.CombinedOutput()
+	// Cosign writes its human-readable verification summary to stderr even
+	// on success. Only stdout contains the signed DSSE envelopes.
+	out, err := cmd.Output()
+	if exit, ok := err.(*exec.ExitError); ok {
+		return string(exit.Stderr), err
+	}
 	return string(out), err
 }
 

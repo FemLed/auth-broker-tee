@@ -32,19 +32,16 @@ ENV GOOGLE_SCOPES="openid email profile https://www.googleapis.com/auth/calendar
 # because in-enclave minting is mandatory (there is no Secret Manager TLS pair
 # and no sealed capsule). TLS is EPHEMERAL: every cold boot mints a fresh cert
 # in enclave memory and nothing is persisted, so a GCP project/org IAM owner has
-# no TLS ciphertext to decrypt. A non-secret mint ledger (src/tls-mint-log.js)
-# guards the Let's Encrypt weekly limit against reboot loops.
+# no TLS ciphertext to decrypt. The GTS directory and Public CA project are
+# pinned in src/gts-eab.js. ACME account keys and bindings are per-order.
 ENV RENEWER_KMS_SIGNER_KEY_VERSION="projects/prod-femled-couple-router/locations/us-west1/keyRings/auth-broker-acme-renewer/cryptoKeys/renewer-governance-signer/cryptoKeyVersions/1"
 ENV ACME_RENEWER_ENABLED="true"
 
 LABEL "tee.launch_policy.log_redirect"="never"
 LABEL "tee.launch_policy.allow_cmd_override"="false"
-# ACME_RENEWER_DRY_RUN is a toggle for staged validation via add-metadata. The
-# REPLICA_* values only locate the other custody replica (src/governance-replica-
-# custody.js): custody is granted on that replica's key-bound attestation, never
-# on these values. None of them is a trust root (every trust-root value is
-# image-baked above / in src).
-LABEL "tee.launch_policy.allow_env_override"="ACME_RENEWER_DRY_RUN,REPLICA_ROLE,REPLICA_PEER_URL,REPLICA_PEER_INSTANCE"
+# Only replica discovery and the initial role are configurable at launch.
+# Custody requires key-bound attestation. TLS policy is fixed in the image.
+LABEL "tee.launch_policy.allow_env_override"="REPLICA_ROLE,REPLICA_PEER_URL,REPLICA_PEER_INSTANCE"
 
 # OCI source/revision labels so Cosign and the verifier can correlate
 # image -> commit at a glance. COMMIT_SHA is set by the build-and-attest

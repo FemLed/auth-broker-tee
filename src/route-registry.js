@@ -54,6 +54,7 @@ export async function initializeRouteRegistry(options = {}) {
       trustAnchors,
       bundle: source.bundle,
       routeDocuments: source.routeDocuments,
+      tenantDocumentsLoaded: !options.skipTenantRouteDocuments,
       verifyAdmission: options.verifyAdmission || tenantAdmissionVerifier,
       now: options.now || new Date(),
       ignoreInvalidRouteDocuments: Boolean(options.ignoreInvalidRouteDocuments),
@@ -104,7 +105,10 @@ export async function refreshRouteRegistry(options = {}) {
   return getRouteRegistryStatus();
 }
 
-export function buildRegistryState({ trustAnchors, bundle, routeDocuments = [], verifyAdmission = null, now = new Date(), ignoreInvalidRouteDocuments = false }) {
+export function buildRegistryState({
+  trustAnchors, bundle, routeDocuments = [], tenantDocumentsLoaded = true, verifyAdmission = null,
+  now = new Date(), ignoreInvalidRouteDocuments = false,
+}) {
   const normalizedAnchors = validateTrustAnchors(trustAnchors);
   const routes = Array.isArray(bundle?.routes) ? bundle.routes : [];
   if (bundle && bundle.schema !== ROUTE_BUNDLE_SCHEMA) {
@@ -158,6 +162,7 @@ export function buildRegistryState({ trustAnchors, bundle, routeDocuments = [], 
     trustAnchors: normalizedAnchors,
     trustAnchorsDigest: sha256Digest(canonicalStringify(normalizedAnchors.raw)),
     bundleDigest: sha256Digest(canonicalStringify(bundleDigestInput)),
+    tenantDocumentsLoaded,
     routeDocumentCount: routeDocuments.length,
     routeDocumentDigest: sha256Digest(canonicalStringify(routeDocuments)),
     tenantApiRoutes,
@@ -281,6 +286,7 @@ export function getRouteRegistryStatus() {
     initializedAt: registryState.initializedAt,
     trustAnchorsDigest: registryState.trustAnchorsDigest,
     routeBundleDigest: registryState.bundleDigest,
+    tenantDocumentsLoaded: registryState.tenantDocumentsLoaded,
     routeDocumentCount: registryState.routeDocumentCount,
     routeDocumentDigest: registryState.routeDocumentDigest,
     tenantApiRouteCount: registryState.tenantApiRoutes.size,
@@ -610,6 +616,7 @@ function emptyRegistryState() {
     trustAnchors: { raw: { schema: ROUTE_TRUST_ANCHORS_SCHEMA, tenants: {} }, tenants: new Map() },
     trustAnchorsDigest: sha256Digest(canonicalStringify({ schema: ROUTE_TRUST_ANCHORS_SCHEMA, tenants: {} })),
     bundleDigest: sha256Digest(canonicalStringify({ schema: ROUTE_BUNDLE_SCHEMA, routes: [] })),
+    tenantDocumentsLoaded: false,
     tenantApiRoutes: new Map(),
     deployWebhookRoutes: new Map(),
     routeSummaries: [],

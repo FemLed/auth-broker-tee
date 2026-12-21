@@ -34,10 +34,14 @@ variable "machine_type" {
 variable "container_image_digest" {
   description = "SHA-256 digest of the active container image (e.g. sha256:abc123...). Used in the WIF attestation condition to restrict secret access to this exact image. Reconciled from the live TEE governance manifest by scripts/reconcile-active-tee-iam.mjs into terraform/active-tee.reconciled.auto.tfvars.json."
   type        = string
+  validation {
+    condition     = can(regex("^sha256:[a-f0-9]{64}$", var.container_image_digest))
+    error_message = "container_image_digest must be an exact sha256 digest."
+  }
 }
 
 variable "candidate_image_digests" {
-  description = "Temporary successor candidate image digests allowed to read the broker's bootstrap secrets during predecessor-approved activation. Keep empty except during a handoff window."
+  description = "Temporary successor digests for bootstrap reads, the DNS signer, Public CA, Vertex AI and service usage. Keep empty during workflow-managed activation."
   type        = list(string)
   default     = []
   validation {
@@ -138,7 +142,7 @@ variable "expected_image_signer_fingerprint" {
 }
 
 variable "expected_image_signer_fingerprint_old" {
-  description = "OPTIONAL hex SHA-256 fingerprint of the previous Cosign public key. When non-empty, the WIF condition accepts EITHER this fingerprint or `expected_image_signer_fingerprint`. Use only during a key rotation window: set this to the outgoing fingerprint, deploy a new image signed with the new key, then drop this variable back to empty once no live image relies on the old key. Documented in SUPPLY_CHAIN_BOOTSTRAP.md Step 9."
+  description = "Optional hex SHA-256 fingerprint of the previous Cosign public key. Both WIF providers accept this fingerprint during the reviewed key rotation window in SUPPLY_CHAIN_BOOTSTRAP.md. Clear it once no live image relies on it."
   type        = string
   default     = ""
   validation {
@@ -207,31 +211,25 @@ variable "route_firestore_collection" {
 }
 
 # ---------------------------------------------------------------------------
-# Enforcement toggles
-#
-# These exist so the bootstrap sequence in SUPPLY_CHAIN_BOOTSTRAP.md can
-# land Terraform changes incrementally without bricking the running TEE.
-#
-#   enforce_signed_image_at_launch  -> Adds tee-signed-image-repos so
-#                                      Confidential Space discovers
-#                                      signatures and publishes verified
-#                                      image_signatures claims.
-#   enforce_signed_image_in_wif     -> WIF token mint requires the
-#                                      attestation token to expose a
-#                                      matching image signature claim.
-#
-# Both default to false so Terraform-apply during initial rollout is
-# safe; flip to true only after a successfully-attested build is the
-# running production image.
+# The replica workflows always set tee-signed-image-repos. Retain both
+# inputs for existing installations and fail closed on stale bootstrap files.
 # ---------------------------------------------------------------------------
 variable "enforce_signed_image_at_launch" {
-  description = "If true, adds tee-signed-image-repos metadata so Confidential Space discovers Cosign signatures and exposes verified image_signatures claims. This does not by itself refuse VM launch; WIF enforcement is controlled by enforce_signed_image_in_wif."
+  description = "Acknowledge mandatory image signature discovery on workflow-managed broker replicas."
   type        = bool
-  default     = false
+  default     = true
+  validation {
+    condition     = var.enforce_signed_image_at_launch
+    error_message = "All broker replicas require signed-image discovery."
+  }
 }
 
 variable "enforce_signed_image_in_wif" {
-  description = "If true, the WIF attribute_condition refuses to mint tokens for an image whose attestation token does not expose a matching KMS Cosign signature fingerprint."
+  description = "Require a matching KMS signature in both broker WIF provider conditions."
   type        = bool
-  default     = false
+  default     = true
+  validation {
+    condition     = var.enforce_signed_image_in_wif
+    error_message = "The broker cannot use unsigned WIF for bootstrap secrets or Public CA."
+  }
 }

@@ -30,14 +30,14 @@ on:
           - a
           - b
       zone:
-        description: "Zone for the replacement (us-west1, where the reserved address lives; us-west1-a for c4-standard-2 TDX)"
+        description: "Original slot zone pinned by the surviving replica"
         required: false
-        default: "us-west1-a"
+        default: "us-west1-b"
         type: string
       machine_type:
         description: "Confidential VM machine type (Intel TDX)"
         required: false
-        default: "c4-standard-2"
+        default: "c3-standard-4"
         type: choice
         options:
           - c4-standard-2
@@ -45,7 +45,7 @@ on:
       attestation_mode:
         description: "Attestation verifier mode (ita required for c4-standard-2 Granite Rapids TDX)"
         required: false
-        default: "ita"
+        default: "gca"
         type: choice
         options:
           - ita
@@ -65,17 +65,34 @@ env:
 jobs:
   enroll:
     name: enroll replacement replica
+    concurrency:
+      group: auth-broker-tee-custody
+      cancel-in-progress: false
+    env:
+      IMAGE_DIGEST: ${{ inputs.image_digest }}
+      LINEAGE: ${{ vars.SUCCESSOR_PREDECESSOR_LINEAGE_DIGEST }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
       - name: Validate inputs and operator statement
         env:
-          IMAGE_DIGEST: ${{ inputs.image_digest }}
+          IMAGE_REFERENCE: ${{ inputs.image_reference }}
+          SERVING_DIGEST: ${{ vars.FIRST_PRINCIPLES_TEE_EXPECTED_IMAGE_DIGEST }}
           ZONE: ${{ inputs.zone }}
           OPERATOR_STATEMENT: ${{ inputs.operator_statement }}
         run: |
-          if [[ ! "${IMAGE_DIGEST}" =~ ^sha256:[a-f0-9]{64}$ ]]; then
-            echo "::error::image_digest must be a sha256 digest"
+          if [[ ! "${IMAGE_DIGEST}" =~ ^sha256:[a-f0-9]{64}$ || "${IMAGE_DIGEST}" != "${SERVING_DIGEST}" ||
+                ! "${LINEAGE}" =~ ^sha256:[a-f0-9]{64}$ ||
+                "${IMAGE_REFERENCE}" != "us-west1-docker.pkg.dev/${GCP_PROJECT_ID}/auth-broker/auth-broker-tee" ]]; then
+            echo "::error::Require the pinned serving image, repository and lineage"
             exit 1
           fi
           if [[ ! "${ZONE}" =~ ^us-west1-[a-c]$ ]]; then
@@ -101,46 +118,53 @@ jobs:
       - name: Resolve the slot and the live replica
         id: slot
         env:
-          IMAGE_DIGEST: ${{ inputs.image_digest }}
           SLOT: ${{ inputs.slot }}
+          ZONE: ${{ inputs.zone }}
         run: |
           digest_hex="${IMAGE_DIGEST#sha256:}"
           short="${digest_hex:0:12}"
           if [[ "${SLOT}" == "a" ]]; then peer_slot=b; else peer_slot=a; fi
           vm_name="auth-broker-tee-${SLOT}-${short}"
           peer_name="auth-broker-tee-${peer_slot}-${short}"
-          if [[ -n "$(gcloud compute instances list --project="${GCP_PROJECT_ID}" --filter="name=${vm_name}" --format='value(name)')" ]]; then
-            echo "::error::${vm_name} still exists; delete the lost replica's VM before enrolling a replacement"
+          existing=$(gcloud compute instances list --project="${GCP_PROJECT_ID}" --filter="name=${vm_name}" --format='value(name)')
+          if [[ -n "${existing}" ]]; then
+            echo "::error::${vm_name} still exists; verify both slots before attempting replacement"
             exit 1
           fi
           peer_zone=$(gcloud compute instances list --project="${GCP_PROJECT_ID}" --filter="name=${peer_name}" --format='value(zone.basename())')
-          if [[ -z "${peer_zone}" ]]; then
-            echo "::error::the live replica ${peer_name} does not exist; with no replica holding the lineage only operator re-genesis remains"
+          if [[ ! "${peer_zone}" =~ ^us-west1-[a-c]$ ]]; then
+            echo "::error::Require exactly one surviving replica"
             exit 1
           fi
           peer_ip=$(gcloud compute instances describe "${peer_name}" --project="${GCP_PROJECT_ID}" --zone="${peer_zone}" \
             --format='value(networkInterfaces[0].accessConfigs[0].natIP)')
-          curl -fsS --max-time 15 "http://${peer_ip}:8080/replica/manifest" > peer-manifest.json
-          jq -e --arg digest "${IMAGE_DIGEST}" \
-            '.imageDigest == $digest and (.status == "active" or .status == "activating_successor") and (.role == "primary" or .role == "custodian")' \
-            peer-manifest.json >/dev/null \
-            || (echo "::error::${peer_name} does not hold the lineage on ${IMAGE_DIGEST}"; jq '{status, role, imageDigest}' peer-manifest.json; exit 1)
-          peer_role=$(jq -r .role peer-manifest.json)
-          pre_recorded_at=$(jq -r '.peer.recordedAt // ""' peer-manifest.json)
-          if [[ "${peer_role}" == "primary" ]]; then role=custodian; else role=primary; fi
+          expected_url=$(gcloud compute instances describe "${peer_name}" --project="${GCP_PROJECT_ID}" --zone="${peer_zone}" \
+            --format='value(metadata.items.tee-env-REPLICA_PEER_URL)')
+          [[ "${expected_url}" == "http://${vm_name}.${ZONE}.c.${GCP_PROJECT_ID}.internal:8080" ]] || {
+            echo "::error::Replacement must use the slot and zone expected by the survivor"; exit 1;
+          }
+          holder=$(gcloud compute addresses describe auth-broker-tee-oauth-ip \
+            --project="${GCP_PROJECT_ID}" --region=us-west1 --format='value(users[0])')
+          if [[ "${holder##*/}" == "${peer_name}" ]]; then
+            node .github/scripts/verify-broker-tls.mjs public "${IMAGE_DIGEST}" failover \
+              --lineage "${LINEAGE}" --instance "${peer_name}"
+            role=custodian
+          elif [[ -z "${holder}" ]]; then
+            node .github/scripts/promote-replica.mjs check "${IMAGE_DIGEST}" "${LINEAGE}" "${peer_ip}" "${peer_name}" "${peer_zone}"
+            role=primary
+          else
+            echo "::error::Unexpected reserved address holder"; exit 1
+          fi
           {
             echo "vm_name=${vm_name}"
             echo "peer_name=${peer_name}"
-            echo "peer_ip=${peer_ip}"
             echo "peer_url=http://${peer_name}.${peer_zone}.c.${GCP_PROJECT_ID}.internal:8080"
             echo "role=${role}"
-            echo "pre_recorded_at=${pre_recorded_at}"
           } >> "$GITHUB_OUTPUT"
-          echo "Replacement ${vm_name} will be re-keyed by ${peer_name} (${peer_role}) as ${role}"
+          echo "Replacement ${vm_name} will be re-keyed by ${peer_name} as ${role}"
 
       - name: Provision the replacement replica
         env:
-          IMAGE_DIGEST: ${{ inputs.image_digest }}
           IMAGE_REFERENCE: ${{ inputs.image_reference }}
           ZONE: ${{ inputs.zone }}
           MACHINE_TYPE: ${{ inputs.machine_type }}
@@ -188,6 +212,7 @@ jobs:
             --service-account="auth-broker-tee@${GCP_PROJECT_ID}.iam.gserviceaccount.com" \
             --scopes=cloud-platform \
             --tags=auth-broker-tee,auth-broker-tee-replica \
+            --description="broker-run:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
             --shielded-secure-boot \
             --shielded-vtpm \
             --shielded-integrity-monitoring \
@@ -198,29 +223,37 @@ jobs:
         env:
           VM_NAME: ${{ steps.slot.outputs.vm_name }}
           ZONE: ${{ inputs.zone }}
-          PEER_IP: ${{ steps.slot.outputs.peer_ip }}
+          PEER_NAME: ${{ steps.slot.outputs.peer_name }}
           ROLE: ${{ steps.slot.outputs.role }}
-          PRE_RECORDED_AT: ${{ steps.slot.outputs.pre_recorded_at }}
         run: |
-          new_ip=$(gcloud compute instances describe "${VM_NAME}" --project="${GCP_PROJECT_ID}" --zone="${ZONE}" \
-            --format='value(networkInterfaces[0].accessConfigs[0].natIP)')
+          if [[ "${ROLE}" == primary ]]; then
+            address=$(gcloud compute instances describe "${VM_NAME}" --project="${GCP_PROJECT_ID}" --zone="${ZONE}" \
+              --format='value(networkInterfaces[0].accessConfigs[0].natIP)')
+            primary="${VM_NAME}"
+            custodian="${PEER_NAME}"
+          else
+            address=public
+            primary="${PEER_NAME}"
+            custodian="${VM_NAME}"
+          fi
+          # Wait for a fresh acknowledgment after the VM was created. A stale
+          # peer name can still refer to the previous occupant of this slot.
+          since=$(date -u +%FT%T.%3NZ)
           deadline=$(( $(date +%s) + 900 ))
           while [[ $(date +%s) -lt ${deadline} ]]; do
-            curl -sS --max-time 15 "http://${PEER_IP}:8080/replica/manifest" > peer-manifest.json || true
-            curl -sS --max-time 15 "http://${new_ip}:8080/replica/manifest" > new-manifest.json || true
-            if jq -e --arg vm "${VM_NAME}" --arg role "${ROLE}" --arg pre "${PRE_RECORDED_AT}" \
-                '.peer.instanceName == $vm and .peer.role == $role and (.peer.recordedAt // "") != $pre' peer-manifest.json >/dev/null 2>&1 \
-                && jq -e --arg role "${ROLE}" \
-                '.status == "active" and .role == $role' new-manifest.json >/dev/null 2>&1; then
-              echo "${VM_NAME} (${new_ip}) holds custody as ${ROLE}"
-              jq '{status, role, epoch, replicaSerial, peer}' peer-manifest.json
+            if node .github/scripts/verify-broker-tls.mjs "${address}" "${IMAGE_DIGEST}" failover \
+                --lineage "${LINEAGE}" --instance "${primary}" --custodian "${custodian}" > primary.json \
+                && jq -e --arg since "${since}" '.lastAcknowledgedAt > $since' primary.json >/dev/null; then
               {
                 echo "## Replica enrolled"
                 echo ""
                 echo "**Replacement:** \`${VM_NAME}\` as ${ROLE}"
+                if [[ "${ROLE}" == primary ]]; then
+                  echo "Verify the replacement before explicitly moving the unattached address. See GTS_ROLLOUT.md."
+                fi
                 echo ""
                 echo "\`\`\`json"
-                jq '{status, role, epoch, imageDigest, replicaSerial, peer}' peer-manifest.json
+                cat primary.json
                 echo "\`\`\`"
               } >> "$GITHUB_STEP_SUMMARY"
               exit 0
@@ -231,13 +264,6 @@ jobs:
           echo "::error::${VM_NAME} was not re-keyed in time"
           exit 1
 
-      - name: Delete the replacement on failure
+      - name: Preserve any replica which may already hold the lineage
         if: failure()
-        env:
-          ZONE: ${{ inputs.zone }}
-          VM_NAME: ${{ steps.slot.outputs.vm_name }}
-        run: |
-          if [[ -n "${VM_NAME}" ]]; then
-            gcloud compute instances delete "${VM_NAME}" \
-              --zone="${ZONE}" --project="${GCP_PROJECT_ID}" --quiet || true
-          fi
+        run: echo "::warning::Verify both replicas, custody and IP ownership before cleanup or retry."

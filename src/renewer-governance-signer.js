@@ -26,7 +26,7 @@ const PAYLOAD_SCHEMA = "femled.authoritative_dns_tee.external_tee_renewer.payloa
 const VALIDITY_MS = 5 * 60 * 1000;
 const RENEWER_CALLER_NAME = "auth-broker-tee";
 const RENEWER_HOST_FQDN = "oauth-tee.femled.ai.";
-const RENEWER_ATTESTATION_AUDIENCE = process.env.RENEWER_ATTESTATION_AUDIENCE || "https://ns1.femled.ai/renewer";
+const RENEWER_ATTESTATION_AUDIENCE = "https://ns1.femled.ai/renewer";
 const RENEWER_KMS_SIGNER_KEY_VERSION = process.env.RENEWER_KMS_SIGNER_KEY_VERSION || "";
 
 let cachedSignerPublicKeyPem = null;
