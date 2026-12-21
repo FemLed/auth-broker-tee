@@ -9,6 +9,13 @@ const ENVELOPE_SCHEMA = "femled.tee.governance.envelope.v1";
 const STATE_ENCRYPTION_ALG = "X25519-HKDF-SHA256-AES-256-GCM";
 const CUSTODY_TRANSFER_SCHEMA = "femled.tee.governance.custody_transfer.v1";
 
+// A custodian cannot have public TLS before promotion. Use its attested
+// activation key to protect the failover workflow credential on port 8080.
+export const PROMOTION_AUDIENCE = "https://oauth-tee.femled.ai/replica-promotion";
+export function promotionAad({ imageDigest, lineageDigest, activationKeyId }) {
+  return { purpose: PROMOTION_AUDIENCE, imageDigest, lineageDigest, activationKeyId };
+}
+
 export function createInMemoryGovernanceKeyMaterial() {
   return buildInMemoryKeyMaterial({
     signing: crypto.generateKeyPairSync("ed25519"),

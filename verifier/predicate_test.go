@@ -172,9 +172,20 @@ func TestValidateRuntimeClaims_ReplicaOverridesAccepted(t *testing.T) {
 	}
 }
 
+func TestValidateRuntimeClaims_TLSOverridesRejected(t *testing.T) {
+	for _, name := range []string{"ACME_DIRECTORY_URL", "ACME_RENEWER_DRY_RUN", "RENEWER_KMS_SIGNER_KEY_VERSION", "NODE_EXTRA_CA_CERTS"} {
+		c := &csClaims{Submods: map[string]any{
+			"container": map[string]any{"env_override": map[string]any{name: "override"}},
+		}}
+		if err := validateRuntimeClaims(c, &config{allowedEnvOverrideKeys: defaultAllowedEnvOverrideKeys}, &verifyReport{}); err == nil {
+			t.Fatalf("accepted TLS override %s", name)
+		}
+	}
+}
+
 func TestValidateRuntimeClaims_HappyPath(t *testing.T) {
 	c := &csClaims{
-		Submods:               map[string]any{"container": map[string]any{"cmd_override": []any{}, "env_override": map[string]any{"ACME_RENEWER_DRY_RUN": "false"}}},
+		Submods:               map[string]any{"container": map[string]any{"cmd_override": []any{}, "env_override": map[string]any{}}},
 		GoogleServiceAccounts: []string{"auth-broker-tee@prod-femled-couple-router.iam.gserviceaccount.com"},
 	}
 	cfg := &config{allowedEnvOverrideKeys: defaultAllowedEnvOverrideKeys, expectedBrokerSA: "auth-broker-tee@prod-femled-couple-router.iam.gserviceaccount.com"}

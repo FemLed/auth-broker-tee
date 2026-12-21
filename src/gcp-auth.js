@@ -6,6 +6,7 @@ import {
 } from "./attestation.js";
 import { ITA_ISSUER } from "./confidential-space-attestation.js";
 import { recordWifTokenExchange } from "./governance-monitor.js";
+import { readBoundedJson } from "./http-helpers.js";
 
 const GCP_PROJECT_ID = process.env.GCP_PROJECT_ID;
 const GCP_PROJECT_NUMBER = process.env.GCP_PROJECT_NUMBER;
@@ -18,7 +19,7 @@ let wifTokenCache = null;
 let wifTokenInFlight = null;
 let cachedLauncherClaims = null;
 
-// Test-only hooks so unit tests that exercise downstream KMS/Secret-Manager/GCS
+// Test-only hooks so unit tests that exercise downstream KMS/Secret Manager/Public CA
 // code paths do not need a live Confidential Space launcher. Production code
 // never calls these; the launcher token is the only token source on a real VM.
 export function primeWifTokenForTests(token, ttlMs = 60 * 60 * 1000) {
@@ -39,7 +40,11 @@ function parseJwtPayload(subjectToken) {
   if (parts.length !== 3) {
     throw new Error("Launcher attestation token is not a JWT");
   }
-  return JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+  try {
+    return JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+  } catch {
+    throw new Error("Launcher attestation token payload is invalid");
+  }
 }
 
 export function resolveWifProviderIdForClaims(claims) {
@@ -103,6 +108,8 @@ export async function getWifAccessToken({
 
       const response = await fetchImpl("https://sts.googleapis.com/v1/token", {
         method: "POST",
+        redirect: "error",
+        signal: AbortSignal.timeout(20_000),
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
@@ -115,11 +122,14 @@ export async function getWifAccessToken({
       });
 
       if (!response.ok) {
-        const errText = await response.text();
-        throw new Error(`WIF STS token exchange failed (${response.status}): ${errText}`);
+        throw new Error(`WIF STS token exchange failed (${response.status})`);
       }
 
-      const data = await response.json();
+      const data = await readBoundedJson(response, 128 * 1024);
+      if (typeof data?.access_token !== "string" || !data.access_token.trim()
+          || !Number.isSafeInteger(data.expires_in) || data.expires_in <= 0) {
+        throw new Error("Invalid WIF STS token response");
+      }
       recordWifTokenExchange({ status: "success" });
       wifTokenCache = {
         token: data.access_token,
@@ -127,7 +137,7 @@ export async function getWifAccessToken({
       };
       return data.access_token;
     } catch (error) {
-      recordWifTokenExchange({ status: "failed", reason: error.message });
+      recordWifTokenExchange({ status: "failed", reason: "attested token exchange failed" });
       throw error;
     } finally {
       if (wifTokenInFlight === exchangePromise) {
@@ -198,16 +208,16 @@ export async function fetchSecretValue(secretResourceName) {
   const url = `https://secretmanager.googleapis.com/v1/${secretResourceName}:access`;
   const response = await fetch(url, {
     headers: { Authorization: `Bearer ${accessToken}` },
+    redirect: "error",
+    signal: AbortSignal.timeout(20_000),
   });
 
   if (!response.ok) {
-    const errText = await response.text();
-    throw new Error(
-      `Secret Manager access failed (${response.status}): ${errText}`
-    );
+    throw new Error(`Secret Manager access failed (${response.status})`);
   }
 
-  const data = await response.json();
+  const data = await readBoundedJson(response, 128 * 1024);
+  if (typeof data?.payload?.data !== "string") throw new Error("Secret Manager returned no payload");
   return Buffer.from(data.payload.data, "base64").toString("utf8");
 }
 
@@ -215,31 +225,6 @@ export async function fetchSecretByName(secretName) {
   return fetchSecretValue(
     `projects/${GCP_PROJECT_ID}/secrets/${secretName}/versions/latest`
   );
-}
-
-export async function writeSecretValue(secretResourceName, value) {
-  const accessToken = await getWifAccessToken();
-
-  const url = `https://secretmanager.googleapis.com/v1/${secretResourceName}:addVersion`;
-  const response = await fetch(url, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      payload: { data: Buffer.from(value).toString("base64") },
-    }),
-  });
-
-  if (!response.ok) {
-    const errText = await response.text();
-    throw new Error(
-      `Secret Manager write failed (${response.status}): ${errText}`
-    );
-  }
-
-  return response.json();
 }
 
 export function getProjectId() {
@@ -257,13 +242,14 @@ export async function kmsAsymmetricSign(keyVersionResource, dataToSign) {
     method: "POST",
     headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
     body: JSON.stringify({ digest: { sha256: digest } }),
+    redirect: "error",
     signal: AbortSignal.timeout(15000),
   });
   if (!response.ok) {
-    throw new Error(`Cloud KMS asymmetricSign failed (${response.status}): ${await response.text()}`);
+    throw new Error(`Cloud KMS asymmetricSign failed (${response.status})`);
   }
-  const data = await response.json();
-  if (typeof data.signature !== "string") throw new Error("Cloud KMS asymmetricSign returned no signature");
+  const data = await readBoundedJson(response, 16 * 1024);
+  if (typeof data?.signature !== "string") throw new Error("Cloud KMS asymmetricSign returned no signature");
   return Buffer.from(data.signature, "base64");
 }
 
@@ -272,45 +258,13 @@ export async function kmsGetPublicKey(keyVersionResource) {
   const url = `https://cloudkms.googleapis.com/v1/${keyVersionResource}/publicKey`;
   const response = await fetch(url, {
     headers: { Authorization: `Bearer ${accessToken}` },
+    redirect: "error",
     signal: AbortSignal.timeout(10000),
   });
   if (!response.ok) {
-    throw new Error(`Cloud KMS getPublicKey failed (${response.status}): ${await response.text()}`);
+    throw new Error(`Cloud KMS getPublicKey failed (${response.status})`);
   }
-  const data = await response.json();
-  if (typeof data.pem !== "string") throw new Error("Cloud KMS getPublicKey returned no pem");
+  const data = await readBoundedJson(response, 16 * 1024);
+  if (typeof data?.pem !== "string") throw new Error("Cloud KMS getPublicKey returned no pem");
   return data.pem;
-}
-
-// Minimal GCS JSON object read/write via the WIF principal. The capsule bucket
-// is untrusted transport: it only ever holds AES-256-GCM ciphertext sealed
-// in-enclave (governance state capsule) plus the non-secret TLS mint ledger
-// (timestamps only), never plaintext key material.
-export async function readGcsObjectJson(bucket, objectName) {
-  const accessToken = await getWifAccessToken();
-  const url = `https://storage.googleapis.com/storage/v1/b/${encodeURIComponent(bucket)}/o/${encodeURIComponent(objectName)}?alt=media`;
-  const response = await fetch(url, {
-    headers: { Authorization: `Bearer ${accessToken}` },
-    signal: AbortSignal.timeout(15000),
-  });
-  if (response.status === 404) return null;
-  if (!response.ok) {
-    throw new Error(`GCS read failed for gs://${bucket}/${objectName} (${response.status}): ${await response.text()}`);
-  }
-  return response.json();
-}
-
-export async function writeGcsObjectJson(bucket, objectName, value) {
-  const accessToken = await getWifAccessToken();
-  const url = `https://storage.googleapis.com/upload/storage/v1/b/${encodeURIComponent(bucket)}/o?uploadType=media&name=${encodeURIComponent(objectName)}`;
-  const response = await fetch(url, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
-    body: JSON.stringify(value),
-    signal: AbortSignal.timeout(15000),
-  });
-  if (!response.ok) {
-    throw new Error(`GCS write failed for gs://${bucket}/${objectName} (${response.status}): ${await response.text()}`);
-  }
-  return response.json();
 }

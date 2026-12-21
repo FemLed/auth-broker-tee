@@ -21,8 +21,9 @@ export const GOVERNANCE_SECURITY_BOUNDARY = {
     "An unfinished handoff is finished by a late finalize or unwound by the candidate's signed decline or by expiry of the pending certificate; a predecessor that has seen the successor's proof never aborts, an expired certificate can no longer be applied, and a successor that applied unseen before an expiry abort is still finalized by its proof while nothing newer was certified.",
     "AI first-principles approval is required but cannot override failed hard checks.",
     "Governance survives while either custody replica is alive; losing both before successor handoff bricks governance instead of enabling recovery.",
-    "The OAuth redirect URI, scopes, project and route collection are image-pinned; launch metadata may only toggle the ACME renewer dry run and locate the custody peer.",
-    "The TLS private key for oauth-tee.femled.ai is ephemeral: it is minted fresh in enclave memory on every boot and has no at-rest form (no sealed capsule, no KMS wrap, never in Secret Manager/GCS/disk), so a GCP project/org IAM owner has no ciphertext to decrypt. TLS confidentiality against a hostile owner is prevented, not merely audited.",
+    "The OAuth redirect URI, scopes, project, route collection and TLS policy are image-pinned; launch metadata may only specify the initial replica role and locate the custody peer.",
+    "Public HTTPS requires a validated Google Trust Services certificate. Each order uses a fresh in-memory ACME account, a Public CA binding obtained with digest-pinned WIF and DNS-01 approval from all four DNS TEEs. TLS issuance confers no governance authority.",
+    "The TLS private key for oauth-tee.femled.ai is generated inside the serving enclave on every order. It never enters a replica transfer, KMS, Secret Manager, Cloud Storage or disk.",
   ],
   nonGoals: [
     "Availability against a hostile GCP owner.",

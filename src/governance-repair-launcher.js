@@ -47,6 +47,8 @@ async function launchRepairJob(job) {
   const url = `https://run.googleapis.com/v2/projects/${getProjectId()}/locations/${REPAIR_JOB_REGION}/jobs/${REPAIR_JOB_NAME}:run`;
   const response = await fetch(url, {
     method: "POST",
+    redirect: "error",
+    signal: AbortSignal.timeout(30_000),
     headers: {
       Authorization: `Bearer ${accessToken}`,
       "Content-Type": "application/json",
@@ -56,7 +58,9 @@ async function launchRepairJob(job) {
     }),
   });
   if (!response.ok) {
-    throw new Error(`repair worker launch failed (${response.status}): ${await response.text()}`);
+    throw new Error(`repair worker launch failed (${response.status})`);
   }
-  return response.json();
+  // The job acknowledges admission with a success status. Discard the Cloud
+  // Run operation body, which can include the private per-run overrides.
+  await response.body?.cancel().catch(() => {});
 }

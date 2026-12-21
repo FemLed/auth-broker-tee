@@ -46,9 +46,9 @@ Concretely, this means:
 - **FemLed cannot modify the running code.** The sealed environment runs a
   specific container image. Any change to the code produces a different
   cryptographic fingerprint that is immediately detectable.
-- **FemLed cannot inspect network traffic.** TLS terminates inside the
-  sealed environment. The load balancer in front of it performs raw TCP
-  passthrough -- it sees only encrypted bytes.
+- **TLS terminates inside the sealed environment.** The public hostname
+  points to a reserved IP on the serving replica. The broker generates its
+  HTTPS key inside that replica.
 
 Your Google tokens pass through this sealed environment and are deposited
 directly into your couple's private, isolated infrastructure. The broker
@@ -107,32 +107,15 @@ is independently verifiable:
      `master`. This is the signature Confidential Space's launcher and
      the Workload Identity Federation condition mechanically check.
 
-5. **When production enforcement is on**, the WIF condition refuses
-   to mint Secret Manager access tokens for any image whose attestation
-   token does not expose a signature whose `signature_algorithm:key_id`
-   matches the value pinned in `terraform.tfvars` as
-   `expected_image_signer_fingerprint`. An unsigned (or wrong-key)
-   image will technically *boot* in the Confidential VM -- the
-   `tee-signed-image-repos` metadata key only tells the launcher where
-   to look for signatures and what to surface in the attestation
-   token; it does not by itself refuse to start unsigned containers.
-   The actual enforcement gate is the WIF CEL: an image whose
-   signatures don't match the pinned fingerprint cannot read a single
-   secret, so the broker fails at startup when `loadSecrets()` is
-   called.
-
-   The two toggles in [terraform/variables.tf](terraform/variables.tf):
-   - `enforce_signed_image_at_launch` -- adds `tee-signed-image-repos`
-     to the VM metadata so the launcher publishes verified
-     `image_signatures` entries in the attestation token.
-   - `enforce_signed_image_in_wif` -- adds the CEL clause that pins
-     to `expected_image_signer_fingerprint`.
-
-   Both ship at `false` for the bootstrap deploy and are flipped to
-   `true` per the runbook in
-   [SUPPLY_CHAIN_BOOTSTRAP.md](SUPPLY_CHAIN_BOOTSTRAP.md). Verify the
-   live state by reading `terraform.tfvars`; if either is not `true`,
-   the broker is running without the mechanical enforcement gate.
+5. **The broker requires a signed image for cloud access.** Every replica
+   launches with `tee-signed-image-repos` for signature discovery. Both
+   Workload Identity Federation (WIF) providers require the attested
+   `signature_algorithm:key_id` to match the approved image signer. Resource
+   grants further limit access to exact image digests. An unsigned image
+   can start a process, but cannot obtain the broker's federated credentials.
+   [Terraform](terraform/variables.tf) rejects attempts to disable either
+   requirement. [SUPPLY_CHAIN_BOOTSTRAP.md](SUPPLY_CHAIN_BOOTSTRAP.md)
+   describes how to check the live configuration.
 
    **Honest trust trade-off.** Confidential Space cannot mechanically
    verify keyless Sigstore signatures today (its signed-image flow
@@ -163,7 +146,7 @@ check (JWT signature -> Sigstore signature -> Fulcio cert SAN -> Rekor
 entry -> compliance predicate). Run it from a machine you control to
 continuously prove the chain is intact.
 
-## Ephemeral in-enclave TLS (minted fresh every boot, never persisted)
+## Public HTTPS: Google Trust Services
 
 The TLS private key for `oauth-tee.femled.ai` **lives only in enclave
 memory** and has **no at-rest form at all**. It is minted fresh in-enclave on
@@ -181,42 +164,38 @@ against a hostile owner a **prevented** property, not merely an audited one.
 (The previous `tls-sealing` KMS key and `tls/…tls-capsule…` object are
 retired.)
 
-Boot (`bootstrapTls` in [`src/acme-renewal.js`](src/acme-renewal.js)) runs
-before the listener binds and **always mints**: there is no capsule to carry
-over. The ACME DNS-01 order rides authoritative-dns-tee's external-TEE-renewer
-trust path -- [`src/renewer-governance-signer.js`](src/renewer-governance-signer.js)
-builds a KMS-signed envelope bound to a fresh Confidential Space attestation
-token (audience `https://ns1.femled.ai/renewer`), which the
-`/governance/routine-zone-change-renewer` route accepts for the narrow
-`_acme-challenge.oauth-tee.femled.ai.` TXT add/remove pair. The leaf private
-key is generated in-TEE and never leaves it. Renewals rotate **in place** via
-`server.setSecureContext()` (no VM reset). `/health` surfaces the runtime TLS
-state (expiry, last rotation) and the mint ledger.
+This revision uses Google Trust Services (GTS) exclusively. The issuing
+directory, hostname, Public CA project, contact and DNS peers are fixed in
+the image. The launch policy permits only replica discovery and initial role
+settings. Check the actual deployment with [VERIFICATION.md](VERIFICATION.md).
 
-**Trade-offs of ephemerality (accepted):**
+1. Before binding port 443, the primary (including an inactive successor)
+   [starts an ACME order](src/acme-renewal.js). Each order gets a new
+   in-memory account key, [single-use External Account Binding](src/gts-eab.js)
+   from Google Public CA using the workload's WIF token, and a separate
+   leaf key. The broker has no persistent ACME account or issuance counter.
+2. A [KMS-signed, attestation-bound request](src/renewer-governance-signer.js)
+   authorizes only a TXT change at `_acme-challenge.oauth-tee.femled.ai.`.
+   All four authoritative DNS TEEs must report approval and reload for that
+   exact envelope. GTS independently checks DNS-01. The broker requests
+   removal of the same TXT value even after a partial failure.
+3. [Certificate validation](src/gts-certificate.js) checks the exact DNS
+   name, server authentication, private key, validity and chain to a bundled
+   GTS root. Renewals are checked daily within 30 days of expiry. A verified
+   replacement takes effect on new connections via `server.setSecureContext()`.
+   A failed order leaves the existing listener and certificate in place.
 
-- Every cold boot consumes a Let's Encrypt issuance. LE allows 5 certs per
-  exact identifier set per 7 days (refilling ~1 per 34h). Routine maintenance
-  reboots are rare, so this is comfortable; the risk is a reboot/crash loop.
-- A non-secret mint ledger ([`src/tls-mint-log.js`](src/tls-mint-log.js))
-  records mint **timestamps only** (never key material) in the capsule bucket
-  so a boot in an already-exhausted week fails fast instead of hammering LE.
-  Tampering with it only affects availability (already a non-goal), never
-  confidentiality.
-- Boot now depends on the authoritative-dns-tee quorum being reachable to
-  satisfy DNS-01, and adds ACME latency before the listener can serve.
+`/health` reports adoption, issuer and timestamps under
+`femled.auth_broker_tee.tls_runtime.v2`. A verifier can bind the observed
+certificate fingerprint to a fresh, attested governance manifest. HTTPS
+readiness alone cannot authorize an inactive candidate to process OAuth.
+Custodians retain governance state without a public TLS key or renewal loop.
+After signed retirement a GTS predecessor keeps its current listener for
+verification and stops placing orders.
 
-`ACME_RENEWER_ENABLED=true` and `RENEWER_KMS_SIGNER_KEY_VERSION` are baked into
-the image (in-enclave minting is mandatory; there is no Secret Manager TLS pair
-to seed). `ACME_RENEWER_DRY_RUN` remains the only operator toggle
-(allow_env_override) for staged validation of the order round-trip; the boot
-path refuses to mint under dry-run.
-
-The fingerprint is not listed in this file because any change to this
-file would change the fingerprint -- a self-referential impossibility.
-Instead, the live fingerprint is obtained directly from the sealed
-environment's attestation token and compared against (a) a local build
-and (b) the Sigstore-signed digest in Rekor.
+Boot still depends on Public CA quotas and all four DNS peers. Retries respect
+`Retry-After` and slow down after DNS failures. The [GTS rollout runbook](GTS_ROLLOUT.md)
+covers digest admission, cutover, recovery and the separate CAA change.
 
 **For the complete technical verification walkthrough, see
 [VERIFICATION.md](VERIFICATION.md). For the supply-chain trust model
@@ -243,8 +222,8 @@ key, plus a Confidential Space token, under an audience `/attestation` never
 requests, whose nonce the candidate computed over its own key ids. Offering
 the predecessor someone else's keys therefore fails. A handoff that stops
 halfway is finished by a late finalize, or unwound by the candidate's signed
-decline or, once the successor certificate has expired, by an abort; a
-predecessor that has seen the successor's proof never aborts
+decline or, for a lost candidate, by an abort after expiry plus five
+minutes. A predecessor that has seen the successor's proof never aborts
 (`successor-recovery.yml` runs either from a failed run's evidence).
 
 Two replicas of the same image keep the broker alive through a restart
@@ -265,15 +244,11 @@ runs `replica-failover.yml`: it stops the lost primary, and the custodian
 accepts promotion only after three minutes without a heartbeat from it. The
 operator then enrolls a replacement (`replica-enroll.yml`).
 
-The price is availability. Losing both replicas loses every copy of the key,
-which means an operator-authorized re-genesis plus an explicit re-admission by
-every relying party ([GENESIS.md](GENESIS.md)).
+Losing both replicas loses every copy of the key. An independent
+[genesis](GENESIS.md) cannot restore that lineage. Each relying party would
+have to explicitly admit the new identity.
 
 Earlier images signed governance with a Cloud KMS key and persisted state in
 GCS capsules. Both were removed: anyone administering the project could use
 the KMS key directly to sign as the broker, and the capsules' data key was
 derivable from fields stored in the capsule itself.
-
-## Lineage Extension Example
-
-This documentation-only marker verifies that the active self-governing TEE can approve, sign, and activate a benign successor without changing runtime behavior.

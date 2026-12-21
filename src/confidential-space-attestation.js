@@ -8,6 +8,9 @@ export const TRUSTED_ATTESTATION_ISSUERS = Object.freeze({
 });
 
 const CONFIDENTIAL_SPACE_AUDIENCE = "https://oauth-tee.femled.ai";
+// /attestation accepts arbitrary caller nonces with the default audience.
+// An adjudication needs a separate attestation purpose.
+export const ADJUDICATION_AUDIENCE = "https://oauth-tee.femled.ai/first-principles-adjudication";
 const JWKS_CACHE_TTL_MS = 60 * 60 * 1000;
 
 const jwksCacheByIssuer = new Map();

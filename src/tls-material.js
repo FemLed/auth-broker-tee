@@ -19,13 +19,28 @@ export function setTlsServer(server) {
   tlsServer = server;
 }
 
+// A restarted primary can learn from its peer that it is now the custodian
+// after its initial custody check timed out. Drop both listener and key.
+export function closePublicTls() {
+  const server = tlsServer;
+  tlsServer = null;
+  current = null;
+  lastRotatedAt = null;
+  if (server) {
+    server.close();
+    server.closeAllConnections();
+  }
+}
+
 export function adoptTlsMaterial({ keyPem, certPem, mintedAt = null }) {
   if (!keyPem || !certPem) throw new Error("adoptTlsMaterial requires keyPem and certPem");
-  current = { keyPem, certPem, mintedAt: mintedAt || null };
+  // If OpenSSL rejects the replacement, health and the renewal window must
+  // continue to describe the certificate actually served.
   if (tlsServer) {
     tlsServer.setSecureContext({ key: keyPem, cert: certPem });
     lastRotatedAt = new Date().toISOString();
   }
+  current = { keyPem, certPem, mintedAt: mintedAt || null };
   return current;
 }
 

@@ -41,8 +41,14 @@ env:
 jobs:
   failover:
     name: promote custodian and move address
+    concurrency:
+      group: auth-broker-tee-custody
+      cancel-in-progress: false
+    env:
+      LINEAGE: ${{ vars.SUCCESSOR_PREDECESSOR_LINEAGE_DIGEST }}
+      IMAGE_DIGEST: ${{ inputs.image_digest }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - name: Checkout at exact commit
         uses: actions/checkout@v4
@@ -50,13 +56,18 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
       - name: Validate inputs and operator statement
         env:
-          IMAGE_DIGEST: ${{ inputs.image_digest }}
+          SERVING_DIGEST: ${{ vars.FIRST_PRINCIPLES_TEE_EXPECTED_IMAGE_DIGEST }}
           OPERATOR_STATEMENT: ${{ inputs.operator_statement }}
         run: |
-          if [[ ! "${IMAGE_DIGEST}" =~ ^sha256:[a-f0-9]{64}$ ]]; then
-            echo "::error::image_digest must be a sha256 digest"
+          if [[ ! "${IMAGE_DIGEST}" =~ ^sha256:[a-f0-9]{64}$ || "${IMAGE_DIGEST}" != "${SERVING_DIGEST}" ||
+                ! "${LINEAGE}" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::Require the pinned serving image and lineage"
             exit 1
           fi
           if ! echo "${OPERATOR_STATEMENT}" | grep -qiE 'operator[- ]authorized.*replica failover'; then
@@ -70,104 +81,86 @@ jobs:
           token_format: access_token
           workload_identity_provider: projects/125139120897/locations/global/workloadIdentityPools/gh-actions-pool/providers/github-oidc
           service_account: ${{ vars.SUCCESSOR_ACTIVATION_SERVICE_ACCOUNT }}
-          access_token_lifetime: 1800s
+          access_token_lifetime: 3600s
 
       - name: Setup gcloud
         uses: google-github-actions/setup-gcloud@v2
 
-      - name: Locate the custodian
+      - name: Verify the custodian and address holder before fencing the primary
         id: custodian
         env:
-          IMAGE_DIGEST: ${{ inputs.image_digest }}
           SLOT: ${{ inputs.custodian_slot }}
         run: |
           digest_hex="${IMAGE_DIGEST#sha256:}"
           vm_name="auth-broker-tee-${SLOT}-${digest_hex:0:12}"
           zone=$(gcloud compute instances list --project="${GCP_PROJECT_ID}" --filter="name=${vm_name}" --format='value(zone.basename())')
-          if [[ -z "${zone}" ]]; then
-            echo "::error::custodian ${vm_name} does not exist"
+          if [[ ! "${zone}" =~ ^us-west1-[a-c]$ ]]; then
+            echo "::error::Require exactly one custodian VM"
             exit 1
           fi
           ip=$(gcloud compute instances describe "${vm_name}" --project="${GCP_PROJECT_ID}" --zone="${zone}" \
             --format='value(networkInterfaces[0].accessConfigs[0].natIP)')
-          curl -fsS --max-time 15 "http://${ip}:8080/replica/manifest" > custodian-manifest.json
-          jq -e --arg digest "${IMAGE_DIGEST}" '.imageDigest == $digest and .status == "active" and .role == "custodian"' \
-            custodian-manifest.json >/dev/null \
-            || (echo "::error::${vm_name} is not an active custodian on ${IMAGE_DIGEST}"; jq '{status, role, imageDigest}' custodian-manifest.json; exit 1)
+          node .github/scripts/promote-replica.mjs check "${IMAGE_DIGEST}" "${LINEAGE}" "${ip}" "${vm_name}" "${zone}"
           if [[ "${SLOT}" == "a" ]]; then primary_slot=b; else primary_slot=a; fi
+          primary_name="auth-broker-tee-${primary_slot}-${digest_hex:0:12}"
+          holder=$(gcloud compute addresses describe auth-broker-tee-oauth-ip \
+            --project="${GCP_PROJECT_ID}" --region=us-west1 --format='value(users[0])')
+          [[ -z "${holder}" || "${holder##*/}" == "${primary_name}" ]] || { echo "::error::Unexpected address holder"; exit 1; }
           {
             echo "vm_name=${vm_name}"
             echo "zone=${zone}"
             echo "ip=${ip}"
-            echo "primary_name=auth-broker-tee-${primary_slot}-${digest_hex:0:12}"
+            echo "primary_name=${primary_name}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Stop the lost primary
+      - name: Fence the lost primary
+        id: fence
         env:
           PRIMARY_NAME: ${{ steps.custodian.outputs.primary_name }}
         run: |
           zone=$(gcloud compute instances list --project="${GCP_PROJECT_ID}" --filter="name=${PRIMARY_NAME}" --format='value(zone.basename())')
           if [[ -z "${zone}" ]]; then
             echo "${PRIMARY_NAME} no longer exists"
-            exit 0
+          else
+            [[ "${zone}" =~ ^us-west1-[a-c]$ ]] || exit 1
+            status=$(gcloud compute instances describe "${PRIMARY_NAME}" --project="${GCP_PROJECT_ID}" --zone="${zone}" --format='value(status)')
+            if [[ "${status}" != "TERMINATED" ]]; then
+              gcloud compute instances stop "${PRIMARY_NAME}" --project="${GCP_PROJECT_ID}" --zone="${zone}" --quiet
+            fi
+            status=$(gcloud compute instances describe "${PRIMARY_NAME}" --project="${GCP_PROJECT_ID}" --zone="${zone}" --format='value(status)')
+            [[ "${status}" == "TERMINATED" ]] || exit 1
           fi
-          status=$(gcloud compute instances describe "${PRIMARY_NAME}" --project="${GCP_PROJECT_ID}" --zone="${zone}" --format='value(status)')
-          echo "${PRIMARY_NAME} is ${status}"
-          if [[ "${status}" != "TERMINATED" ]]; then
-            gcloud compute instances stop "${PRIMARY_NAME}" --project="${GCP_PROJECT_ID}" --zone="${zone}" --quiet
-          fi
+          holder=$(gcloud compute addresses describe auth-broker-tee-oauth-ip \
+            --project="${GCP_PROJECT_ID}" --region=us-west1 --format='value(users[0])')
+          [[ -z "${holder}" || "${holder##*/}" == "${PRIMARY_NAME}" ]] || exit 1
+          holder_name="${holder##*/}"
+          echo "holder=${holder_name:-none}" >> "$GITHUB_OUTPUT"
 
       - name: Promote the custodian
         env:
           CUSTODIAN_IP: ${{ steps.custodian.outputs.ip }}
-          AUDIENCE: https://oauth-tee.femled.ai/governance
+          VM_NAME: ${{ steps.custodian.outputs.vm_name }}
+          ZONE: ${{ steps.custodian.outputs.zone }}
         run: |
           # The custodian waits out three minutes of silence from the primary.
           deadline=$(( $(date +%s) + 480 ))
-          while :; do
-            token=$(curl -fsS \
-              -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
-              "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${AUDIENCE}" | jq -r .value)
-            if [[ -z "${token}" || "${token}" == "null" ]]; then
-              echo "::error::Failed to mint GitHub OIDC token for promotion"
-              exit 1
-            fi
-            echo "::add-mask::${token}"
-            status=$(curl -sS --max-time 90 \
-              -X POST \
-              -H "Authorization: Bearer ${token}" \
-              "http://${CUSTODIAN_IP}:8080/governance/replica-promote" \
-              --output promote-response.json \
-              --write-out '%{http_code}' || echo "000")
-            if [[ "${status}" == "202" ]]; then
-              jq '{status, role: .manifest.replica.role, epoch: .manifest.epoch}' promote-response.json
-              exit 0
-            fi
-            if [[ "${status}" == "409" ]] && jq -e '.error | test("promotion is allowed after")' promote-response.json >/dev/null 2>&1 \
-                && [[ $(date +%s) -lt ${deadline} ]]; then
-              jq -r .error promote-response.json
-              sleep 30
-              continue
-            fi
-            echo "::error::promotion refused (${status})"
-            jq '{error}' promote-response.json || true
-            exit 1
+          until node .github/scripts/promote-replica.mjs promote "${IMAGE_DIGEST}" "${LINEAGE}" \
+              "${CUSTODIAN_IP}" "${VM_NAME}" "${ZONE}"; do
+            [[ $? == 75 && $(date +%s) -lt ${deadline} ]] || exit 1
+            sleep 30
           done
 
       - name: Wait for the new primary to serve
         env:
           CUSTODIAN_IP: ${{ steps.custodian.outputs.ip }}
-          IMAGE_DIGEST: ${{ inputs.image_digest }}
+          VM_NAME: ${{ steps.custodian.outputs.vm_name }}
         run: |
           # The promoted replica mints its TLS certificate in-enclave before it
           # opens 443.
-          deadline=$(( $(date +%s) + 600 ))
+          deadline=$(( $(date +%s) + 900 ))
           while [[ $(date +%s) -lt ${deadline} ]]; do
-            curl -sS --max-time 10 --resolve "oauth-tee.femled.ai:443:${CUSTODIAN_IP}" \
-              https://oauth-tee.femled.ai/.well-known/femled-tee-governance.json > primary-manifest.json 2>/dev/null || true
-            if jq -e --arg digest "${IMAGE_DIGEST}" \
-                '.payload.status == "active" and .payload.replica.role == "primary" and .payload.imageDigest == $digest' \
-                primary-manifest.json >/dev/null 2>&1; then
+            if node .github/scripts/verify-broker-tls.mjs "${CUSTODIAN_IP}" "${IMAGE_DIGEST}" failover \
+                --instance "${VM_NAME}" --lineage "${LINEAGE}"; then
               echo "New primary serves on ${CUSTODIAN_IP}"
               exit 0
             fi
@@ -181,15 +174,16 @@ jobs:
         env:
           VM_NAME: ${{ steps.custodian.outputs.vm_name }}
           ZONE: ${{ steps.custodian.outputs.zone }}
-          IMAGE_DIGEST: ${{ inputs.image_digest }}
+          HOLDER: ${{ steps.fence.outputs.holder }}
         run: |
-          bash scripts/move-reserved-ip.sh --to "${VM_NAME}" --to-zone "${ZONE}" --expect-digest "${IMAGE_DIGEST}"
+          bash scripts/move-reserved-ip.sh --to "${VM_NAME}" --to-zone "${ZONE}" --expect-digest "${IMAGE_DIGEST}" \
+            --expect-holder "${HOLDER}" --expect-lineage "${LINEAGE}" --failover
           {
             echo "## Replica failover complete"
             echo ""
             echo "**New primary:** \`${VM_NAME}\` (${ZONE}) holds oauth-tee.femled.ai's reserved address."
             echo ""
             echo "### Next operator steps"
-            echo "1. Delete the lost primary's VM."
-            echo "2. Enroll a replacement in its slot with replica-enroll.yml, so the lineage again has two replicas."
+            echo "1. Independently verify the promoted primary and obtain approval before deleting the fenced VM."
+            echo "2. Enroll its replacement with replica-enroll.yml in the original zone."
           } >> "$GITHUB_STEP_SUMMARY"

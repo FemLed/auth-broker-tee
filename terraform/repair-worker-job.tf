@@ -19,7 +19,7 @@ variable "enable_repair_worker" {
 }
 
 variable "repair_worker_image_digest" {
-  description = "Pre-resolved repair-worker image digest. Set by CI or leave empty to resolve repair_worker_image:repair_worker_image_tag locally."
+  description = "Exact approved repair-worker digest. During a broker IAM change pin the currently deployed job image."
   type        = string
   default     = ""
   validation {
@@ -34,35 +34,15 @@ variable "repair_worker_image" {
   default     = "us-west1-docker.pkg.dev/prod-femled-couple-router/auth-broker/auth-broker-tee-repair-worker"
 }
 
-variable "repair_worker_image_tag" {
-  description = "Repair-worker image tag to resolve when repair_worker_image_digest is empty."
-  type        = string
-  default     = "latest"
-}
-
-data "external" "repair_worker_image_digest" {
-  count = var.enable_repair_worker && var.repair_worker_image_digest == "" ? 1 : 0
-  program = ["bash", "-c", <<-EOF
-    DIGEST=$(gcloud artifacts docker images describe ${var.repair_worker_image}:${var.repair_worker_image_tag} --format='value(image_summary.digest)' 2>/dev/null)
-    echo "{\"digest\": \"$DIGEST\"}"
-  EOF
-  ]
-}
-
-locals {
-  repair_worker_image_digest = var.repair_worker_image_digest != "" ? var.repair_worker_image_digest : try(data.external.repair_worker_image_digest[0].result.digest, "")
-  repair_worker_enabled      = var.enable_repair_worker && local.repair_worker_image_digest != ""
-}
-
 resource "google_service_account" "auth_broker_repair_worker" {
-  count        = local.repair_worker_enabled ? 1 : 0
+  count        = var.enable_repair_worker ? 1 : 0
   account_id   = "auth-broker-repair-worker"
   display_name = "Auth Broker TEE Repair Worker"
   description  = "Untrusted mini-swe-agent candidate builder for auth-broker-tee repair proposals"
 }
 
 locals {
-  repair_worker_roles = local.repair_worker_enabled ? toset([
+  repair_worker_roles = var.enable_repair_worker ? toset([
     "roles/aiplatform.user",
     "roles/artifactregistry.reader",
     "roles/cloudbuild.builds.viewer",
@@ -78,11 +58,20 @@ resource "google_project_iam_member" "auth_broker_repair_worker_roles" {
 }
 
 resource "google_cloud_run_v2_job" "auth_broker_repair_worker" {
-  count               = local.repair_worker_enabled ? 1 : 0
+  count               = var.enable_repair_worker ? 1 : 0
   name                = "auth-broker-tee-repair-worker"
   location            = var.region
   project             = var.project_id
   deletion_protection = false
+
+  # Reconciliation must never roll the worker to a mutable tag or plan to
+  # delete the job and its grants because an image lookup failed.
+  lifecycle {
+    precondition {
+      condition     = var.repair_worker_image_digest != ""
+      error_message = "Pin the approved repair_worker_image_digest before planning changes to the enabled worker."
+    }
+  }
 
   depends_on = [
     google_project_service.cloud_run,
@@ -97,7 +86,7 @@ resource "google_cloud_run_v2_job" "auth_broker_repair_worker" {
       timeout         = "5400s"
 
       containers {
-        image = "${var.repair_worker_image}@${local.repair_worker_image_digest}"
+        image = "${var.repair_worker_image}@${var.repair_worker_image_digest}"
 
         resources {
           limits = {
@@ -142,32 +131,32 @@ resource "google_cloud_run_v2_job" "auth_broker_repair_worker" {
 }
 
 resource "google_project_iam_custom_role" "auth_broker_repair_launcher" {
-  count       = local.repair_worker_enabled ? 1 : 0
+  count       = var.enable_repair_worker ? 1 : 0
   role_id     = "authBrokerRepairLauncher"
   title       = "Auth Broker Repair Launcher"
-  description = "Minimal permissions for the active TEE to run and inspect the pre-provisioned repair-worker job"
+  description = "Allow the active broker to launch the pre-provisioned repair worker with job-specific inputs"
   permissions = [
-    "run.executions.get",
-    "run.jobs.get",
     "run.jobs.run",
     "run.jobs.runWithOverrides",
-    "run.operations.get",
   ]
 }
 
-resource "google_project_iam_member" "auth_broker_wif_repair_launcher" {
-  count   = local.repair_worker_enabled ? 1 : 0
-  project = var.project_id
-  role    = google_project_iam_custom_role.auth_broker_repair_launcher[0].id
-  member  = local.wif_principal
+# Never let the serving workload run the IAM reconciler with overrides.
+resource "google_cloud_run_v2_job_iam_member" "auth_broker_wif_repair_launcher" {
+  count    = var.enable_repair_worker ? 1 : 0
+  project  = var.project_id
+  location = var.region
+  name     = google_cloud_run_v2_job.auth_broker_repair_worker[0].name
+  role     = google_project_iam_custom_role.auth_broker_repair_launcher[0].id
+  member   = local.wif_principal
 }
 
 output "auth_broker_repair_worker_job_name" {
   description = "Cloud Run Job name for the untrusted auth-broker repair worker"
-  value       = local.repair_worker_enabled ? google_cloud_run_v2_job.auth_broker_repair_worker[0].name : "(not deployed -- no repair-worker image found)"
+  value       = var.enable_repair_worker ? google_cloud_run_v2_job.auth_broker_repair_worker[0].name : "(disabled)"
 }
 
 output "auth_broker_repair_worker_image_digest" {
-  description = "Resolved repair-worker image digest used by the Cloud Run Job"
-  value       = local.repair_worker_image_digest
+  description = "Approved repair-worker image digest used by the Cloud Run Job"
+  value       = var.enable_repair_worker ? var.repair_worker_image_digest : ""
 }

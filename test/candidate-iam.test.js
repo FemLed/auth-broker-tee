@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
-  ARTIFACT_REPOSITORY,
   buildIamOperations,
   candidateWifPrincipal,
   SECRET_ACCESSOR_SECRETS,
-  SECRET_VERSION_ADDER_SECRETS,
 } from "../scripts/reconcile-candidate-resource-iam.mjs";
 
 const DIGEST = "sha256:" + "a".repeat(64);
@@ -18,23 +18,17 @@ test("candidate resource IAM script constructs only expected bindings", () => {
   });
   const member = candidateWifPrincipal(DIGEST);
 
-  // Ephemeral TLS: a successor candidate mints its own in-enclave cert at boot,
-  // so it gets NO TLS-sealing KMS or TLS-capsule bucket grant. It DOES need the
-  // renewer-governance-signer (signerVerifier + viewer) to sign the DNS-01
-  // renewer envelope for that boot mint and the TLS mint ledger object, plus
-  // secrets (accessor + adder) and Artifact Registry reader.
-  assert.equal(operations.length, SECRET_ACCESSOR_SECRETS.length + SECRET_VERSION_ADDER_SECRETS.length + 4);
+  // Only the activator reads OCI evidence. The VM launcher pulls the image.
+  assert.equal(operations.length, SECRET_ACCESSOR_SECRETS.length + 2);
   assert.ok(operations.every((operation) => operation.command.some((part) => part === `--member=${member}`)));
 
   const secretAccessorOps = operations.filter((operation) => operation.role === "roles/secretmanager.secretAccessor");
   assert.deepEqual(secretAccessorOps.map((operation) => operation.resource), [...SECRET_ACCESSOR_SECRETS]);
-  assert.ok(!secretAccessorOps.some((operation) => /tls/.test(operation.resource)),
-    "TLS material must never be granted via Secret Manager");
-
-  const secretWriterOps = operations.filter((operation) => operation.role === "roles/secretmanager.secretVersionAdder");
-  assert.deepEqual(secretWriterOps.map((operation) => operation.resource), [...SECRET_VERSION_ADDER_SECRETS]);
-  assert.ok(!secretWriterOps.some((operation) => /tls/.test(operation.resource)),
-    "TLS material must never be written to Secret Manager");
+  const allowlist = JSON.parse(readFileSync(".compliance/secrets-allowlist.json", "utf8"));
+  assert.deepEqual(SECRET_ACCESSOR_SECRETS, Object.values(allowlist.read));
+  assert.deepEqual(allowlist.aux_read, {});
+  assert.deepEqual(allowlist.write, {});
+  assert.doesNotMatch(JSON.stringify(operations), /tls|acme-account-key|secretVersionAdder|storage\.|bucket/);
 
   // The only KMS grants a successor candidate gets are the renewer signer
   // (signerVerifier + viewer). The retired tls-sealing key and the
@@ -54,17 +48,11 @@ test("candidate resource IAM script constructs only expected bindings", () => {
   assert.ok(!operations.some((operation) => /\/governance-signer$/.test(operation.resource)),
     "no candidate is granted the retired KMS governance signer");
 
-  const bucketOps = operations.filter((operation) => operation.kind === "bucket");
-  assert.equal(bucketOps.length, 1);
-  assert.match(bucketOps[0].resource, /\/tls\/mint-log\.v1\.json$/);
-  assert.equal(bucketOps[0].role, "roles/storage.objectAdmin");
-  assert.ok(bucketOps[0].command.some((part) => part.startsWith("--condition=expression=resource.name.endsWith(\"/objects/tls/mint-log.v1.json\")")),
-    "the mint ledger grant must be limited to that one object");
-
-  const artifactOps = operations.filter((operation) => operation.kind === "artifactRepository");
-  assert.equal(artifactOps.length, 1);
-  assert.match(artifactOps[0].resource, new RegExp(`${ARTIFACT_REPOSITORY}$`));
-  assert.equal(artifactOps[0].role, "roles/artifactregistry.reader");
+  assert.ok(operations.every((op) => ["kmsKey", "secret"].includes(op.kind) && op.command.includes("--condition=None")));
+  const revoke = buildIamOperations({ operation: "revoke", candidateImageDigest: DIGEST });
+  assert.deepEqual(revoke, operations.map((op) => ({
+    ...op, command: op.command.map((arg) => arg === "add-iam-policy-binding" ? "remove-iam-policy-binding" : arg),
+  })));
 });
 
 test("a genesis candidate gets exactly the successor bindings: no governance key or capsule access", () => {
@@ -85,48 +73,70 @@ test("candidate resource IAM script rejects arbitrary operations and invalid dig
   );
 });
 
-test("candidate project role reconciler dry-run allowlists roles and member shape", () => {
-  const result = spawnSync("bash", ["scripts/reconcile-candidate-project-roles.sh"], {
+function dryRun(overrides) {
+  return spawnSync("bash", ["scripts/reconcile-candidate-project-roles.sh"], {
     encoding: "utf8",
     env: {
       ...process.env,
       DRY_RUN: "true",
       RECONCILE_OPERATION: "grant",
       CANDIDATE_IMAGE_DIGEST: DIGEST,
+      ...overrides,
     },
   });
-  assert.equal(result.status, 0, result.stderr);
-  const report = JSON.parse(result.stdout);
-  assert.deepEqual(report.roles, [
-    "roles/aiplatform.user",
-    "roles/serviceusage.serviceUsageConsumer",
-  ]);
-  assert.equal(report.candidateImageDigest, DIGEST);
-  assert.match(report.memberDigest, /^sha256:[a-f0-9]{64}$/);
+}
+
+test("project role grant and revoke pin only the broker WIF digest, including Public CA", () => {
+  for (const operation of ["grant", "revoke"]) {
+    const result = dryRun({ RECONCILE_OPERATION: operation });
+    assert.equal(result.status, 0, result.stderr);
+    const report = JSON.parse(result.stdout);
+    assert.equal(report.operation, operation);
+    assert.deepEqual(report.roles, [
+      "roles/aiplatform.user",
+      "roles/serviceusage.serviceUsageConsumer",
+      "roles/publicca.externalAccountKeyCreator",
+    ]);
+    assert.equal(report.candidateImageDigest, DIGEST);
+    assert.equal(report.memberDigest, "sha256:" + createHash("sha256").update(candidateWifPrincipal(DIGEST)).digest("hex"));
+  }
 });
 
-test("candidate project role reconciler rejects invalid operation and digest", () => {
-  const invalidOperation = spawnSync("bash", ["scripts/reconcile-candidate-project-roles.sh"], {
-    encoding: "utf8",
-    env: {
-      ...process.env,
-      DRY_RUN: "true",
-      RECONCILE_OPERATION: "owner",
-      CANDIDATE_IMAGE_DIGEST: DIGEST,
-    },
-  });
+test("candidate project role reconciler rejects invalid operations, digests and job overrides", () => {
+  const invalidOperation = dryRun({ RECONCILE_OPERATION: "owner" });
   assert.notEqual(invalidOperation.status, 0);
   assert.match(invalidOperation.stderr, /grant or revoke/);
 
-  const invalidDigest = spawnSync("bash", ["scripts/reconcile-candidate-project-roles.sh"], {
-    encoding: "utf8",
-    env: {
-      ...process.env,
-      DRY_RUN: "true",
-      RECONCILE_OPERATION: "grant",
-      CANDIDATE_IMAGE_DIGEST: "latest",
-    },
-  });
+  const invalidDigest = dryRun({ CANDIDATE_IMAGE_DIGEST: "latest" });
   assert.notEqual(invalidDigest.status, 0);
   assert.match(invalidDigest.stderr, /sha256/);
+  for (const name of ["PROJECT_ID", "PROJECT_NUMBER", "WIF_POOL_ID"]) {
+    const result = dryRun({ [name]: "other" });
+    assert.equal(result.status, 64);
+    assert.match(result.stderr, /fixed auth-broker/);
+  }
+});
+
+test("Terraform keeps GTS access on promotion and preserves the historical secret and locked bucket", () => {
+  const acme = readFileSync("terraform/acme-renewer.tf", "utf8");
+  const main = readFileSync("terraform/main.tf", "utf8");
+  const job = readFileSync("terraform/successor-activation.tf", "utf8");
+  const bucket = readFileSync("terraform/governance-state-capsule.tf", "utf8");
+  assert.match(main, /service\s*=\s*"publicca.googleapis.com"/);
+  assert.match(main, /broker_wif_principals\s*=\s*toset\(concat\(\[local\.wif_principal\], local\.candidate_wif_principals\)\)/);
+  assert.match(acme, /for_each\s*=\s*local\.broker_wif_principals[^}]+roles\/publicca\.externalAccountKeyCreator[^}]+member\s*=\s*each\.value/);
+  assert.doesNotMatch(main, /candidate_wif_artifact_reader|google_project_iam_member" "broker_artifact_reader/);
+  assert.match(main, /google_artifact_registry_repository_iam_member" "broker_artifact_reader"/);
+  assert.match(acme, /removed\s*\{\s*from = google_secret_manager_secret\.acme_account_key\s*lifecycle\s*\{\s*destroy = false/);
+  assert.match(acme, /condition\s*=\s*!local\.legacy_broker_serving/);
+  assert.equal(main.match(/accepted_image_signer_celset\}\.exists\(/g).length, 2);
+  assert.doesNotMatch(main, /enforce_signed_image_in_wif\s*\?/);
+  assert.match(bucket, /prevent_destroy = true/);
+  assert.match(bucket, /is_locked\s*=\s*true/);
+  assert.doesNotMatch(main + job + acme + bucket, /secretVersionAdder|tls_mint_log|storage\.objectAdmin|storage\.buckets\.setIamPolicy/);
+  assert.match(job, /command\s*=\s*\[\s*"\/usr\/bin\/env", "-i",[^]+?"\/bin\/bash", "-ceu",.*reconcile-candidate-project-roles\.sh/);
+  const genesis = readFileSync("scripts/promote-genesis.sh", "utf8");
+  assert.match(genesis, /audit-tls-iam\.mjs/);
+  assert.match(genesis, /SUCCESSOR_PREDECESSOR_LINEAGE_DIGEST/);
+  assert.doesNotMatch(genesis, /retire-digest|variable (delete|set)|set-iam-policy|remove-iam-policy-binding/);
 });

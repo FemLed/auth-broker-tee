@@ -22,7 +22,7 @@ in order; any failure short-circuits the workflow.
 
 | Check                    | Tool                       | Defends against                                                                                                  |
 |--------------------------|----------------------------|------------------------------------------------------------------------------------------------------------------|
-| `semgrep`                | Semgrep with `semgrep.yml` | Logging tokens/secrets to stdout; fs writes outside `tls.js`; forbidden module imports; unaudited HTTP servers; `eval`/`Function` |
+| `semgrep`                | Semgrep with `semgrep.yml` | Logging tokens/secrets to stdout; filesystem writes; forbidden module imports; unaudited HTTP servers; `eval`/`Function` |
 | `check-routes`           | `acorn` AST walk           | Adding HTTP routes without updating `route-allowlist.json`                                                       |
 | `check-secrets`          | `acorn` AST walk           | Adding Secret Manager secret reads without updating `secrets-allowlist.json` (and by extension Terraform IAM)    |
 | `check-imports`          | `acorn` AST walk           | Pulling in any new module not on the explicit allowlist; dynamic `import(...)` with non-literal specifiers       |

@@ -11,13 +11,17 @@ const MAX_ERROR_LENGTH = 240;
 
 const JS_EXTENSIONS = new Set([".js", ".mjs"]);
 const GOVERNANCE_CRITICAL_PATTERNS = [
+  /(^|\/)\.github\/scripts\/(verify-broker-tls|verify-successor-build|verify-dns-admission|promote-replica|broker-request|request-first-principles|create-first-principles-request|verify-first-principles-adjudication)\.mjs$/,
+  /(^|\/)scripts\/(activate-successor|verify-handoff|audit-tls-iam|reconcile-active-tee-iam|reconcile-candidate-resource-iam)\.mjs$/,
   /(^|\/)src\/governance-/,
   /(^|\/)src\/first-principles-/,
   /(^|\/)src\/vertex-gemini\.js$/,
-  /(^|\/)src\/gcp-auth\.js$/,
+  /(^|\/)src\/(broker-image|confidential-space-attestation|gcp-auth|github-oidc|http-helpers)\.js$/,
+  /(^|\/)src\/(acme-renewal|gts-certificate|gts-eab|renewer-governance-signer|tls-material)\.js$/,
   /(^|\/)src\/attestation\.js$/,
   /(^|\/)src\/route-registry\.js$/,
   /(^|\/)src\/server\.js$/,
+  /(^|\/)src\/source-structure-evidence\.js$/,
 ];
 const SENSITIVE_CALLEES = new Set([
   "fetch",
@@ -25,6 +29,10 @@ const SENSITIVE_CALLEES = new Set([
   "fetchSecretValue",
   "writeSecretValue",
   "getWifAccessToken",
+  "mintExternalAccountBinding",
+  "assertIssuedCertificate",
+  "adoptTlsMaterial",
+  "buildRenewerEnvelope",
   "getMetadataAccessToken",
   "requestAttestationToken",
   "signGovernancePayload",
@@ -47,6 +55,7 @@ const SURFACE_PATTERNS = [
   ["route-registry", /route[-_]registry|RouteRegistry|routeBundle|routeTrust/i],
   ["attestation", /attestation|ConfidentialSpace|requestAttestationToken/i],
   ["wif", /WIF|getWifAccessToken|workload identity|sts\.googleapis/i],
+  ["tls", /acme-renewal|tls-material|setSecureContext|publicca\.googleapis|api\.pki\.goog|gts-(certificate|eab)|renewer-governance-signer/i],
   ["secret-manager", /SecretManager|fetchSecret|writeSecret|secretmanager/i],
   ["cloud-run", /Cloud Run|run\.googleapis|traffic|deploy/i],
 ];

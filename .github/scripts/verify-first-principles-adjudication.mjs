@@ -1,140 +1,106 @@
 #!/usr/bin/env node
-import crypto from "node:crypto";
-import fs from "node:fs";
-import { canonicalStringify } from "../../src/canonical-json.js";
+import { appendFileSync, readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+import { parseArgs } from "node:util";
+import { canonicalStringify, sha256Digest } from "../../src/canonical-json.js";
+import { ADJUDICATION_AUDIENCE, verifyConfidentialSpaceAttestation } from "../../src/confidential-space-attestation.js";
+import { isMigrationPredecessor, isPinnedMigrationLeaf, MIGRATION_LINEAGE, verifySignedBrokerWorkload } from "./verify-broker-tls.mjs";
+import { validateComplianceSummary } from "./verify-successor-build.mjs";
 
-const GCA_ISSUER = "https://confidentialcomputing.googleapis.com";
-const ITA_ISSUER = "https://portal.trustauthority.intel.com";
-const TRUSTED_ATTESTATION_ISSUERS = Object.freeze({
-  [GCA_ISSUER]: `${GCA_ISSUER}/.well-known/openid-configuration`,
-  [ITA_ISSUER]: `${ITA_ISSUER}/.well-known/openid-configuration`,
-});
-const CONFIDENTIAL_SPACE_AUDIENCE = "https://oauth-tee.femled.ai";
+const REPO = "FemLed/auth-broker-tee";
+const WORKFLOWS = new Map([
+  ["push", "build-and-attest"],
+  ["pull_request_target", "tee-first-principles-review"],
+  ["workflow_dispatch", "operator-genesis"],
+]);
+const isDigest = (value) => typeof value === "string" && /^sha256:[a-f0-9]{64}$/.test(value);
+const digest = (value) => sha256Digest(canonicalStringify(value));
 
-const args = new Map();
-for (let i = 2; i < process.argv.length; i += 2) {
-  args.set(process.argv[i], process.argv[i + 1]);
-}
-
-const responsePath = args.get("--response") || "first-principles-response.json";
-const requestPath = args.get("--request") || "first-principles-request.json";
-const requireApprove = process.argv.includes("--require-approve");
-
-const response = JSON.parse(fs.readFileSync(responsePath, "utf8"));
-const request = JSON.parse(fs.readFileSync(requestPath, "utf8"));
-const expectedImageDigest = process.env.FIRST_PRINCIPLES_TEE_EXPECTED_IMAGE_DIGEST;
-const expectedPromptDigest = process.env.FIRST_PRINCIPLES_EXPECTED_PROMPT_DIGEST;
-
-if (!expectedImageDigest) {
-  fail("FIRST_PRINCIPLES_TEE_EXPECTED_IMAGE_DIGEST is required so GitHub does not trust an arbitrary GCP-owner-controlled TEE");
-}
-if (!response.payload || !response.attestationToken) {
-  fail("Adjudication response must include payload and attestationToken");
-}
-
-const payload = response.payload;
-const failures = [];
-const payloadDigest = sha256Digest(canonicalStringify(payload));
-expectEqual("payloadDigest", response.payloadDigest, payloadDigest);
-expectEqual("schema", payload.schema, "femled.first_principles.adjudication.v1");
-expectEqual("repository", payload.repository, request.repository);
-expectEqual("eventName", payload.eventName, request.eventName);
-expectEqual("headSha", payload.headSha, request.headSha);
-expectEqual("workflowRunId", String(payload.workflowRunId), String(request.workflowRunId));
-expectEqual("nonce", payload.nonce, request.nonce);
-// The diff is TEE-fetched directly from GitHub at headSha (not caller-supplied),
-// so its diffDigest/changedFilesDigest/sourceEvidenceDigest are inside the
-// attestation-bound payload (covered by the payloadDigest + attestation checks).
-// There is no request.diff to recompute; reject a request that smuggles one in.
-if (Object.prototype.hasOwnProperty.call(request, "diff")) {
-  failures.push("request must not carry a caller-supplied diff; the TEE fetches it from GitHub");
-}
-if (request.complianceRulesDigest) expectEqual("complianceRulesDigest", payload.complianceRulesDigest, request.complianceRulesDigest);
-if (expectedPromptDigest) expectEqual("promptDigest", payload.promptDigest, expectedPromptDigest);
-if (payload.expiresAt && Date.parse(payload.expiresAt) < Date.now()) failures.push("adjudication expired");
-if (!["APPROVE", "REQUEST_CHANGES"].includes(payload.decision)) failures.push("decision must be APPROVE or REQUEST_CHANGES");
-if (requireApprove && payload.decision !== "APPROVE") failures.push(`TEE requested changes: ${payload.reasoning}`);
-
-const attestation = await verifyConfidentialSpaceAttestation(response.attestationToken);
-if (!nonceMatches(attestation.eat_nonce, payloadDigest)) failures.push("attestation nonce does not bind to payload digest");
-if (attestation.submods?.container?.image_digest !== expectedImageDigest) {
-  failures.push(`attested image digest mismatch: expected ${expectedImageDigest}, got ${attestation.submods?.container?.image_digest}`);
-}
-if (attestation.dbgstat !== "disabled-since-boot") failures.push("TEE debug status is not disabled-since-boot");
-if (attestation.swname !== "CONFIDENTIAL_SPACE") failures.push("attestation is not for Confidential Space");
-
-if (failures.length > 0) fail(failures.join("; "));
-
-if (process.env.GITHUB_OUTPUT) {
-  fs.appendFileSync(process.env.GITHUB_OUTPUT, `decision=${payload.decision}\n`);
-  fs.appendFileSync(process.env.GITHUB_OUTPUT, `image_digest=${attestation.submods?.container?.image_digest || ""}\n`);
-  fs.appendFileSync(process.env.GITHUB_OUTPUT, `model=${payload.model || ""}\n`);
-  fs.appendFileSync(process.env.GITHUB_OUTPUT, `policy_version=${payload.policyVersion || ""}\n`);
-}
-
-console.log(`TEE First Principles decision verified: ${payload.decision}`);
-console.log(`Reasoning: ${payload.reasoning}`);
-
-function expectEqual(name, actual, expected) {
-  if (actual !== expected) failures.push(`${name} mismatch: expected ${expected}, got ${actual}`);
-}
-
-function fail(message) {
-  console.error(`::error::${message}`);
-  process.exit(1);
-}
-
-function sha256Digest(input) {
-  return `sha256:${crypto.createHash("sha256").update(input).digest("hex")}`;
-}
-
-async function verifyConfidentialSpaceAttestation(jwt) {
-  const parts = jwt.split(".");
-  if (parts.length !== 3) fail("attestationToken is not a JWT");
-  const header = JSON.parse(Buffer.from(parts[0], "base64url").toString());
-  const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString());
-  const signedData = Buffer.from(`${parts[0]}.${parts[1]}`);
-  const signature = Buffer.from(parts[2], "base64url");
-  if (header.alg !== "RS256" && header.alg !== "PS384") {
-    fail(`unexpected attestation JWT algorithm: ${header.alg}`);
+// Verify what the serving broker reviewed, including the exact compliance
+// bytes submitted on push. Only the old epoch-1 pair uses the original audience.
+export async function verifyAdjudication({
+  request, response, reviewer, imageDigest, promptDigest, lineage, eventName, workflowRunId, sha, fetchImpl = fetch,
+}) {
+  const workflow = WORKFLOWS.get(eventName);
+  const genesis = eventName === "workflow_dispatch";
+  const workflowRef = `${REPO}/.github/workflows/${workflow}.yml@refs/heads/master`;
+  if (!genesis && !lineage && isMigrationPredecessor(imageDigest, MIGRATION_LINEAGE)) lineage = MIGRATION_LINEAGE;
+  const legacy = !genesis && isMigrationPredecessor(imageDigest, lineage);
+  if (!workflow || !isDigest(imageDigest) || !isDigest(promptDigest)
+      || reviewer.imageDigest !== imageDigest || !reviewer.certificateFingerprint
+      || (legacy ? !isPinnedMigrationLeaf(reviewer.certificateFingerprint) : reviewer.tls?.fingerprint !== reviewer.certificateFingerprint)
+      || (genesis ? reviewer.status !== "inactive" || reviewer.epoch !== 0
+        : reviewer.status !== "active" || !isDigest(lineage) || reviewer.lineageDigest !== lineage)) {
+    throw new Error("Missing or mismatched reviewer pins");
   }
-  const discoveryUrl = TRUSTED_ATTESTATION_ISSUERS[payload.iss];
-  if (!discoveryUrl) fail(`attestation iss mismatch: ${payload.iss}`);
-
-  const discoveryResp = await fetch(discoveryUrl);
-  if (!discoveryResp.ok) fail(`Confidential Space OIDC discovery failed: ${discoveryResp.status}`);
-  const discovery = await discoveryResp.json();
-  const jwksResp = await fetch(discovery.jwks_uri);
-  if (!jwksResp.ok) fail(`Confidential Space JWKS fetch failed: ${jwksResp.status}`);
-  const jwks = await jwksResp.json();
-  const jwk = jwks.keys.find((key) => key.kid === header.kid);
-  if (!jwk) fail(`No Confidential Space JWKS key for kid ${header.kid}`);
-
-  const publicKey = crypto.createPublicKey({ key: jwk, format: "jwk" });
-  const valid = header.alg === "PS384"
-    ? crypto.verify(
-      "sha384",
-      signedData,
-      { key: publicKey, padding: crypto.constants.RSA_PKCS1_PSS_PADDING, saltLength: crypto.constants.RSA_PSS_SALTLEN_DIGEST },
-      signature,
-    )
-    : crypto.verify("RSA-SHA256", signedData, publicKey, signature);
-  if (!valid) fail("Confidential Space attestation signature verification failed");
-  if (payload.aud !== CONFIDENTIAL_SPACE_AUDIENCE) fail(`attestation aud mismatch: ${payload.aud}`);
-  if (payload.exp && payload.exp < Math.floor(Date.now() / 1000)) fail("attestation is expired");
-  if (payload.iss === ITA_ISSUER) {
-    if (payload.hwmodel !== "INTEL_TDX") fail(`ITA attestation hwmodel mismatch: ${payload.hwmodel}`);
-    if (payload.tdx?.cvm_compliance_status !== "gcp_compliant_cvm") {
-      fail(`ITA attestation cvm_compliance_status mismatch: ${payload.tdx?.cvm_compliance_status}`);
-    }
-    if (payload.tdx?.attester_tcb_status !== "UpToDate") {
-      fail(`ITA attestation attester_tcb_status mismatch: ${payload.tdx?.attester_tcb_status}`);
-    }
+  if (request.repository !== REPO || request.eventName !== eventName
+      || !/^[1-9]\d*$/.test(workflowRunId) || request.workflowRunId !== workflowRunId
+      || !/^[a-f0-9]{40}$/.test(request.headSha) || !/^[a-f0-9]{40}$/.test(request.baseSha)
+      || (eventName === "pull_request_target" ? request.baseSha : request.headSha) !== sha
+      || !/^[a-zA-Z0-9_-]{43}$/.test(request.nonce) || Object.hasOwn(request, "diff")
+      || typeof request.complianceSummary !== "string"
+      || request.complianceSummaryDigest !== sha256Digest(request.complianceSummary)) {
+    throw new Error("Invalid review request or compliance summary");
   }
-  return payload;
+  if (eventName === "push") {
+    validateComplianceSummary(JSON.parse(request.complianceSummary), sha, request.complianceRulesDigest);
+  }
+  const { payload, payloadDigest, attestationToken } = response;
+  const oidc = payload?.githubOidc;
+  if (payload?.schema !== "femled.first_principles.adjudication.v1" || payloadDigest !== digest(payload)
+      || payload.promptDigest !== promptDigest || oidc?.repository !== REPO || oidc.workflowRef !== workflowRef
+      || oidc.eventName !== eventName || oidc.runId !== workflowRunId || oidc.sha !== sha || oidc.ref !== "refs/heads/master"
+      || !Array.isArray(payload.changedFiles) || payload.changedFilesDigest !== digest(payload.changedFiles)
+      || ![payload.diffDigest, payload.sourceEvidenceDigest, payload.sourceFilesDigest].every(isDigest)) {
+    throw new Error("Review provenance, evidence or prompt mismatch");
+  }
+  for (const key of ["repository", "eventName", "pullNumber", "baseSha", "headSha", "workflowRunId",
+    "workflowRunUrl", "nonce", "complianceSummaryDigest", "complianceRulesDigest"]) {
+    if (payload[key] !== request[key]) throw new Error(`Adjudication ${key} mismatch`);
+  }
+  const issued = Date.parse(payload.issuedAt);
+  const expires = Date.parse(payload.expiresAt);
+  if (!(issued <= Date.now() + 60_000 && expires > Date.now() && issued < expires && expires - issued <= 30 * 60_000)) {
+    throw new Error("Invalid adjudication lifetime");
+  }
+  const claims = await verifyConfidentialSpaceAttestation(attestationToken, {
+    expectedNonce: payloadDigest, expectedImageDigest: imageDigest,
+    expectedAudience: legacy ? "https://oauth-tee.femled.ai" : ADJUDICATION_AUDIENCE,
+    fetchImpl: (url, init) => fetchImpl(url, { ...init, redirect: "error" }),
+  });
+  const instance = verifySignedBrokerWorkload(claims);
+  if (instance !== reviewer.instance || !["a", "b"].some((slot) =>
+    instance === `auth-broker-tee-${slot}-${imageDigest.slice(7, 19)}`)) {
+    throw new Error("Adjudication came from another broker instance");
+  }
+  if (payload.decision !== "APPROVE" || !Array.isArray(payload.violatedPrinciples) || payload.violatedPrinciples.length) {
+    throw new Error("TEE did not approve this change");
+  }
+  return {
+    decision: payload.decision, mode: genesis ? "genesis" : "active-tee", payload_digest: payloadDigest,
+    image_digest: imageDigest, lineage_digest: genesis ? "" : lineage, prompt_digest: promptDigest,
+  };
 }
 
-function nonceMatches(eatNonce, expected) {
-  if (Array.isArray(eatNonce)) return eatNonce.includes(expected);
-  return eatNonce === expected;
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try {
+    const { values } = parseArgs({ options: {
+      request: { type: "string" }, response: { type: "string" }, "require-approve": { type: "boolean" },
+    } });
+    if (!values["require-approve"]) throw new Error();
+    const read = (file) => JSON.parse(readFileSync(file, "utf8"));
+    const result = await verifyAdjudication({
+      request: read(values.request), response: read(values.response), reviewer: read("first-principles-reviewer.json"),
+      imageDigest: process.env.FIRST_PRINCIPLES_TEE_EXPECTED_IMAGE_DIGEST,
+      promptDigest: process.env.FIRST_PRINCIPLES_EXPECTED_PROMPT_DIGEST,
+      lineage: process.env.SUCCESSOR_PREDECESSOR_LINEAGE_DIGEST,
+      eventName: process.env.GITHUB_EVENT_NAME, workflowRunId: process.env.GITHUB_RUN_ID, sha: process.env.GITHUB_SHA,
+    });
+    for (const [key, value] of Object.entries(result)) appendFileSync(process.env.GITHUB_OUTPUT, `${key}=${value}\n`);
+    console.log(`TEE First Principles decision verified: ${result.decision}`);
+  } catch {
+    // Never forward arbitrary response strings to the Actions log parser.
+    console.error("::error::First Principles approval, evidence or reviewer verification failed");
+    process.exitCode = 1;
+  }
 }

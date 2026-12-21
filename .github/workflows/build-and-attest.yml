@@ -34,9 +34,8 @@ on:
 
 permissions:
   contents: read
+  actions: read       # Read the original compliance artifact on a partial rerun
   id-token: write     # OIDC for Sigstore keyless + GCP WIF
-  packages: read
-  pull-requests: write
 
 env:
   IMAGE_REGISTRY: us-west1-docker.pkg.dev
@@ -62,10 +61,14 @@ env:
 jobs:
   compliance:
     name: compliance gate
+    permissions:
+      contents: read
+      pull-requests: write
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:
       rules_digest: ${{ steps.compliance.outputs.rules_digest }}
+      artifact: ${{ steps.compliance.outputs.artifact }}
       summary_path: ${{ steps.compliance.outputs.summary_path }}
     steps:
       - name: Checkout at exact commit
@@ -118,16 +121,25 @@ jobs:
           bash .compliance/run.sh
           rules_digest=$(jq -r .compliance_rules_digest .compliance-results/summary.json)
           echo "rules_digest=${rules_digest}" >> "$GITHUB_OUTPUT"
+          echo "artifact=compliance-summary-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
           echo "summary_path=.compliance-results/summary.json" >> "$GITHUB_OUTPUT"
 
       - name: Upload compliance summary
         uses: actions/upload-artifact@v4
         with:
-          name: compliance-summary
+          name: ${{ steps.compliance.outputs.artifact }}
           path: |
             .compliance-results/
           include-hidden-files: true
           retention-days: 90
+
+      - name: Test broker, offline GTS issuance, custody and rollout gates
+        env:
+          NODE_ENV: test
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          node --test test/*.test.js
+          go -C verifier test ./... -count=1
 
       - name: Comment compliance digest on PR
         if: github.event_name == 'pull_request'
@@ -159,7 +171,7 @@ jobs:
             });
 
   tee-first-principles-review:
-    # Post-merge (push) genesis-bootstrap gate. Named distinctly from the
+    # Post-merge (push) signing gate. Named distinctly from the
     # dedicated pull_request_target "TEE First Principles Review" workflow so the
     # two do NOT share a status-check context: on PRs this job is skipped and an
     # ambiguous skipped "tee-first-principles-review" context would otherwise block
@@ -168,14 +180,17 @@ jobs:
     name: tee-first-principles-review (post-merge push)
     needs: compliance
     if: github.event_name == 'push'
+    env:
+      SUCCESSOR_LEGACY_TLS_FINGERPRINT: ${{ vars.SUCCESSOR_LEGACY_TLS_FINGERPRINT }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
-      decision: ${{ steps.review-mode.outputs.decision }}
-      key_id: ${{ steps.verify.outputs.key_id }}
-      model: ${{ steps.verify.outputs.model }}
-      policy_version: ${{ steps.verify.outputs.policy_version }}
-      mode: ${{ steps.review-mode.outputs.mode }}
+      decision: ${{ steps.verify.outputs.decision }}
+      mode: ${{ steps.verify.outputs.mode }}
+      payload_digest: ${{ steps.verify.outputs.payload_digest }}
+      image_digest: ${{ steps.verify.outputs.image_digest }}
+      lineage_digest: ${{ steps.verify.outputs.lineage_digest }}
+      prompt_digest: ${{ steps.verify.outputs.prompt_digest }}
     steps:
       - name: Checkout at exact commit
         uses: actions/checkout@v4
@@ -187,64 +202,32 @@ jobs:
       - name: Download compliance summary from gate job
         uses: actions/download-artifact@v4
         with:
-          name: compliance-summary
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          name: ${{ needs.compliance.outputs.artifact }}
           path: .compliance-results/
 
-      - name: Build adjudication request
-        run: node .github/scripts/create-first-principles-request.mjs first-principles-request.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
 
-      # Image signing UNCONDITIONALLY requires a signed APPROVE First Principles
-      # adjudication from the active TEE. There is deliberately no bootstrap /
-      # break-glass bypass: GitHub repository variables, branch protection, or
-      # admin identity must never become a governance root of trust. Recovery
-      # from a lost lineage is the operator-genesis path against a live attested
-      # reviewer, not a CI flag.
-      - name: Determine TEE review mode
-        id: review-mode
-        env:
-          AUTH_BROKER_URL: ${{ vars.AUTH_BROKER_URL || 'https://oauth-tee.femled.ai' }}
+      - name: Build adjudication request for this verified compliance summary
         run: |
-          echo "mode=active-tee" >> "$GITHUB_OUTPUT"
-          echo "decision=APPROVE" >> "$GITHUB_OUTPUT"
-          echo "url=${AUTH_BROKER_URL}" >> "$GITHUB_OUTPUT"
+          node .github/scripts/verify-successor-build.mjs .compliance-results/summary.json '${{ needs.compliance.outputs.rules_digest }}'
+          node .github/scripts/create-first-principles-request.mjs first-principles-request.json
 
-      - name: Request GitHub OIDC token for TEE
-        id: oidc
+      - name: Ask the serving TEE to adjudicate First Principles
         env:
-          AUDIENCE: https://oauth-tee.femled.ai/first-principles
-        run: |
-          token_json=$(curl -fsS \
-            -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
-            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${AUDIENCE}")
-          token=$(echo "${token_json}" | jq -r .value)
-          if [[ -z "${token}" || "${token}" == "null" ]]; then
-            echo "::error::Failed to mint GitHub OIDC token for TEE adjudication"
-            exit 1
-          fi
-          {
-            echo "token<<EOF"
-            echo "${token}"
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Ask TEE to adjudicate First Principles
-        env:
-          OIDC_TOKEN: ${{ steps.oidc.outputs.token }}
-          AUTH_BROKER_URL: ${{ steps.review-mode.outputs.url }}
-        run: |
-          curl -fsS \
-            -X POST \
-            -H "Authorization: Bearer ${OIDC_TOKEN}" \
-            -H "Content-Type: application/json" \
-            --data-binary @first-principles-request.json \
-            "${AUTH_BROKER_URL}/first-principles/adjudicate" \
-            > first-principles-response.json
+          FIRST_PRINCIPLES_TEE_EXPECTED_IMAGE_DIGEST: ${{ vars.FIRST_PRINCIPLES_TEE_EXPECTED_IMAGE_DIGEST }}
+          SUCCESSOR_PREDECESSOR_LINEAGE_DIGEST: ${{ vars.SUCCESSOR_PREDECESSOR_LINEAGE_DIGEST }}
+        run: node .github/scripts/request-first-principles.mjs review
 
       - name: Verify signed TEE adjudication
         id: verify
         env:
           FIRST_PRINCIPLES_TEE_EXPECTED_IMAGE_DIGEST: ${{ vars.FIRST_PRINCIPLES_TEE_EXPECTED_IMAGE_DIGEST }}
           FIRST_PRINCIPLES_EXPECTED_PROMPT_DIGEST: ${{ vars.FIRST_PRINCIPLES_EXPECTED_PROMPT_DIGEST }}
+          SUCCESSOR_PREDECESSOR_LINEAGE_DIGEST: ${{ vars.SUCCESSOR_PREDECESSOR_LINEAGE_DIGEST }}
         run: |
           node .github/scripts/verify-first-principles-adjudication.mjs \
             --request first-principles-request.json \
@@ -254,10 +237,11 @@ jobs:
       - name: Upload signed TEE adjudication
         uses: actions/upload-artifact@v4
         with:
-          name: tee-first-principles-adjudication
+          name: tee-first-principles-adjudication-${{ github.run_attempt }}
           path: |
             first-principles-request.json
             first-principles-response.json
+            first-principles-reviewer.json
           retention-days: 90
 
   build-and-sign:
@@ -265,12 +249,16 @@ jobs:
     needs:
       - compliance
       - tee-first-principles-review
-    if: github.event_name == 'push'
+    if: >-
+      github.event_name == 'push' &&
+      needs.tee-first-principles-review.outputs.mode == 'active-tee' &&
+      needs.tee-first-principles-review.outputs.decision == 'APPROVE'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
       image_digest: ${{ steps.compare.outputs.digest }}
       image_ref: ${{ steps.compare.outputs.image_ref }}
+      build_attempt: ${{ steps.compare.outputs.build_attempt }}
       repair_worker_image_digest: ${{ steps.build_repair_worker.outputs.digest }}
       repair_worker_image_ref: ${{ steps.build_repair_worker.outputs.image_ref }}
     steps:
@@ -283,8 +271,13 @@ jobs:
       - name: Download compliance summary from gate job
         uses: actions/download-artifact@v4
         with:
-          name: compliance-summary
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          name: ${{ needs.compliance.outputs.artifact }}
           path: .compliance-results/
+
+      - name: Bind the compliance artifact to this push before signing
+        run: node .github/scripts/verify-successor-build.mjs .compliance-results/summary.json '${{ needs.compliance.outputs.rules_digest }}'
 
       - name: Authenticate to GCP via WIF
         id: gcp-auth
@@ -370,6 +363,7 @@ jobs:
           fi
           echo "Reproducible build PASSED: ${d1}"
           echo "digest=${d1}" >> "$GITHUB_OUTPUT"
+          echo "build_attempt=${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
           echo "image_ref=${{ steps.build1.outputs.image_path }}" >> "$GITHUB_OUTPUT"
 
       - name: Install crane
@@ -386,9 +380,12 @@ jobs:
           SHORT_SHA=$(echo '${{ github.sha }}' | cut -c1-12)
           crane copy "${IMAGE_PATH}@${DIGEST}" "${IMAGE_PATH}:${SHORT_SHA}"
           crane copy "${IMAGE_PATH}@${DIGEST}" "${IMAGE_PATH}:latest"
-          # Clean up staging tags
-          crane delete "${{ steps.build1.outputs.staging_tag }}" || true
-          crane delete "${{ steps.build2.outputs.staging_tag }}" || true
+          # Both staging tags reference the manifest we still need to sign.
+          # Only remove the tags; deleting a manifest can remove all its tags.
+          for tag in '${{ steps.build1.outputs.staging_tag }}' '${{ steps.build2.outputs.staging_tag }}'; do
+            gcloud artifacts docker tags delete "$tag" --project="${GCP_PROJECT_ID}" --quiet \
+              || echo "::warning::Staging tag retained: ${tag}"
+          done
 
       - name: Build and push repair-worker image
         id: build_repair_worker
@@ -418,7 +415,7 @@ jobs:
       - name: Install cosign
         uses: sigstore/cosign-installer@v3
         with:
-          cosign-release: v2.4.1
+          cosign-release: v2.6.6
 
       - name: Cosign keyless sign image (Fulcio + Rekor, public chain)
         env:
@@ -484,10 +481,7 @@ jobs:
           cp .compliance-results/summary.json predicate.json
 
           # Inject runtime context absent from the local-run summary,
-          # including the tee-first-principles-review decision (either
-          # APPROVE from the active TEE or BOOTSTRAP_WITHOUT_ACTIVE_TEE
-          # from the operator-authorized bypass) so external verifiers can
-          # see exactly which path this build took.
+          # including the required APPROVE from the active TEE.
           jq --arg image_digest "${DIGEST}" \
              --arg image_ref '${{ steps.compare.outputs.image_ref }}' \
              --arg sha '${{ github.sha }}' \
@@ -500,6 +494,10 @@ jobs:
              --arg kms_algorithm 'ECDSA_P256_SHA256' \
              --arg tee_review_decision '${{ needs.tee-first-principles-review.outputs.decision }}' \
              --arg tee_review_mode '${{ needs.tee-first-principles-review.outputs.mode }}' \
+             --arg review_payload '${{ needs.tee-first-principles-review.outputs.payload_digest }}' \
+             --arg reviewer_image '${{ needs.tee-first-principles-review.outputs.image_digest }}' \
+             --arg reviewer_lineage '${{ needs.tee-first-principles-review.outputs.lineage_digest }}' \
+             --arg review_prompt '${{ needs.tee-first-principles-review.outputs.prompt_digest }}' \
              '.image_digest = $image_digest
               | .image_reference = $image_ref
               | .commit_sha = $sha
@@ -515,7 +513,11 @@ jobs:
                 }
               | .tee_first_principles_review = {
                   status: $tee_review_decision,
-                  mode: $tee_review_mode
+                  mode: $tee_review_mode,
+                  payload_digest: $review_payload,
+                  image_digest: $reviewer_image,
+                  lineage_digest: $reviewer_lineage,
+                  prompt_digest: $review_prompt
                 }
              ' predicate.json > predicate.tmp && mv predicate.tmp predicate.json
 
@@ -561,28 +563,63 @@ jobs:
             echo "rekor-cli search --sha ${DIGEST#sha256:}"
             echo "\`\`\`"
             echo ""
-            echo "### Deploy"
+            echo "### Prepare a signed successor"
             echo ""
-            echo "Update terraform.tfvars with:"
-            echo "\`\`\`hcl"
-            echo "container_image        = \"${IMAGE_PATH}:${SHORT_SHA}\""
-            echo "container_image_digest = \"${DIGEST}\""
-            echo "repair_worker_image   = \"${REPAIR_IMAGE_PATH}\""
-            echo "repair_worker_image_digest = \"${REPAIR_DIGEST}\""
-            echo "\`\`\`"
-            echo ""
-            echo "Then run \`terraform apply\` and recreate the Confidential VM."
+            echo "Verify \`${IMAGE_PATH}@${DIGEST}\` and its predicate. Keep both predecessor replicas and their IAM."
+            echo "Admit this exact digest in both DNS registries and converge all four DNS TEEs before opening candidate IAM."
+            echo "Follow GTS_ROLLOUT.md for approval, predecessor-signed handoff, verification and post-handoff reconciliation."
+            echo "Repair-worker artifact (separate): \`${REPAIR_IMAGE_PATH}@${REPAIR_DIGEST}\`."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # Re-run this job and its dependent after the exact signed digest is admitted
+  # in DNS. The original push event and successful build outputs are retained.
+  successor-approval:
+    name: check successor approval
+    needs: build-and-sign
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    permissions: {}
+    runs-on: ubuntu-24.04
+    outputs:
+      approved: ${{ steps.gate.outputs.approved }}
+      approved_attempt: ${{ steps.gate.outputs.approved_attempt }}
+    steps:
+      - name: Check operator approval for this signed digest
+        id: gate
+        env:
+          CANDIDATE: ${{ needs.build-and-sign.outputs.image_digest }}
+          BUILD_ATTEMPT: ${{ needs.build-and-sign.outputs.build_attempt }}
+          APPROVED: ${{ vars.SUCCESSOR_APPROVED_IMAGE_DIGEST }}
+          ENABLE: ${{ vars.ENABLE_SUCCESSOR_ACTIVATION }}
+        run: |
+          [[ "${CANDIDATE}" =~ ^sha256:[a-f0-9]{64}$ ]]
+          [[ "${BUILD_ATTEMPT}" =~ ^[1-9][0-9]*$ ]]
+          if [[ "${ENABLE}" == true && "${APPROVED}" == "${CANDIDATE}" && "${GITHUB_RUN_ATTEMPT}" -gt "${BUILD_ATTEMPT}" ]]; then
+            echo "approved=true" >> "$GITHUB_OUTPUT"
+            echo "approved_attempt=${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+          else
+            echo "Holding signed candidate \`${CANDIDATE}\` for DNS admission and operator approval. No candidate IAM or VMs." >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   successor-activation:
     name: successor activation
     needs:
       - compliance
       - build-and-sign
+      - successor-approval
     if: >-
       github.event_name == 'push' &&
       github.ref == 'refs/heads/master' &&
-      vars.ENABLE_SUCCESSOR_ACTIVATION == 'true'
+      needs.successor-approval.outputs.approved == 'true' &&
+      needs.successor-approval.outputs.approved_attempt == github.run_attempt &&
+      vars.ENABLE_SUCCESSOR_ACTIVATION == 'true' &&
+      vars.SUCCESSOR_APPROVED_IMAGE_DIGEST == needs.build-and-sign.outputs.image_digest
+    concurrency:
+      group: auth-broker-tee-custody
+      cancel-in-progress: false
+    env:
+      PREDECESSOR_IMAGE_DIGEST: ${{ vars.FIRST_PRINCIPLES_TEE_EXPECTED_IMAGE_DIGEST }}
+      PREDECESSOR_LINEAGE_DIGEST: ${{ vars.SUCCESSOR_PREDECESSOR_LINEAGE_DIGEST }}
+      SUCCESSOR_LEGACY_TLS_FINGERPRINT: ${{ vars.SUCCESSOR_LEGACY_TLS_FINGERPRINT }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -597,10 +634,16 @@ jobs:
           echo "WORK_DIR=${RUNNER_TEMP}/tee-successor-activation" >> "$GITHUB_ENV"
           mkdir -p "${RUNNER_TEMP}/tee-successor-activation"
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
       - name: Download compliance summary from gate job
         uses: actions/download-artifact@v4
         with:
-          name: compliance-summary
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          name: ${{ needs.compliance.outputs.artifact }}
           path: .compliance-results/
 
       - name: Validate activation inputs
@@ -615,16 +658,15 @@ jobs:
           MACHINE_TYPE: ${{ vars.SUCCESSOR_MACHINE_TYPE || 'c3-standard-4' }}
           ATTESTATION_MODE: ${{ vars.SUCCESSOR_ATTESTATION_MODE || 'gca' }}
         run: |
-          if [[ -z "${CANDIDATE_IMAGE_DIGEST}" ]]; then
-            echo "::error::build-and-sign did not expose an image digest"
+          if [[ ! "${CANDIDATE_IMAGE_DIGEST}" =~ ^sha256:[a-f0-9]{64}$ ||
+                ! "${PREDECESSOR_IMAGE_DIGEST}" =~ ^sha256:[a-f0-9]{64}$ ||
+                ! "${PREDECESSOR_LINEAGE_DIGEST}" =~ ^sha256:[a-f0-9]{64}$ ||
+                "${PREDECESSOR_IMAGE_DIGEST}" == "${CANDIDATE_IMAGE_DIGEST}" ]]; then
+            echo "::error::Require distinct signed candidate and serving digests and a pinned predecessor lineage"
             exit 1
           fi
-          if [[ -z "${SUCCESSOR_ACTIVATION_SERVICE_ACCOUNT}" ]]; then
-            echo "::error::SUCCESSOR_ACTIVATION_SERVICE_ACCOUNT must name the deploy/activation service account"
-            exit 1
-          fi
-          if [[ "${SUCCESSOR_ACTIVATION_SERVICE_ACCOUNT}" == "gh-actions-publisher@prod-femled-couple-router.iam.gserviceaccount.com" ]]; then
-            echo "::error::Do not use gh-actions-publisher for successor activation; keep image publishing separate from deploy authority"
+          if [[ "${SUCCESSOR_ACTIVATION_SERVICE_ACCOUNT}" != "auth-broker-activator@prod-femled-couple-router.iam.gserviceaccount.com" ]]; then
+            echo "::error::Require the dedicated auth-broker activator"
             exit 1
           fi
           if [[ -n "${SUCCESSOR_CANDIDATE_IP}" ]]; then
@@ -670,7 +712,16 @@ jobs:
             echo "primary_peer_url=http://${primary}.${PRIMARY_ZONE}.c.${GCP_PROJECT_ID}.internal:8080"
             echo "custodian_peer_url=http://${custodian}.${CUSTODIAN_ZONE}.c.${GCP_PROJECT_ID}.internal:8080"
           } >> "$GITHUB_OUTPUT"
-          test -s .compliance-results/summary.json
+          node .github/scripts/verify-successor-build.mjs .compliance-results/summary.json '${{ needs.compliance.outputs.rules_digest }}'
+
+      - name: Require both broker digests on all four attested DNS TEEs
+        env:
+          CANDIDATE_IMAGE_DIGEST: ${{ needs.build-and-sign.outputs.image_digest }}
+          DNS_TEE_EXPECTED_IMAGE_DIGEST: ${{ vars.DNS_TEE_EXPECTED_IMAGE_DIGEST }}
+          DNS_TEE_EXPECTED_LINEAGE_DIGEST: ${{ vars.DNS_TEE_EXPECTED_LINEAGE_DIGEST }}
+        run: |
+          node .github/scripts/verify-dns-admission.mjs "${CANDIDATE_IMAGE_DIGEST}" "${PREDECESSOR_IMAGE_DIGEST}" \
+            > "${WORK_DIR}/dns-admission.json"
 
       - name: Authenticate to GCP for activation
         uses: google-github-actions/auth@v2
@@ -683,8 +734,25 @@ jobs:
       - name: Setup gcloud for activation
         uses: google-github-actions/setup-gcloud@v2
 
+      - uses: sigstore/cosign-installer@v3
+        with:
+          cosign-release: v2.6.6
+
+      - name: Verify the signed image and predicate from the original build attempt
+        env:
+          CANDIDATE: ${{ needs.build-and-sign.outputs.image_digest }}
+          BUILD_ATTEMPT: ${{ needs.build-and-sign.outputs.build_attempt }}
+          RULES: ${{ needs.compliance.outputs.rules_digest }}
+          FIRST_PRINCIPLES_EXPECTED_PROMPT_DIGEST: ${{ vars.FIRST_PRINCIPLES_EXPECTED_PROMPT_DIGEST }}
+        run: |
+          gcloud auth configure-docker us-west1-docker.pkg.dev --quiet
+          node .github/scripts/verify-successor-build.mjs .compliance-results/summary.json \
+            "${RULES}" "${CANDIDATE}" "${BUILD_ATTEMPT}" > "${WORK_DIR}/verified-build.json"
+
       - name: Locate the predecessor
         id: predecessor
+        env:
+          CANDIDATE_IMAGE_DIGEST: ${{ needs.build-and-sign.outputs.image_digest }}
         run: |
           holder=$(gcloud compute addresses describe auth-broker-tee-oauth-ip \
             --project="${GCP_PROJECT_ID}" --region=us-west1 --format='value(users[0])')
@@ -692,6 +760,9 @@ jobs:
             echo "::error::the reserved address auth-broker-tee-oauth-ip is not attached to a predecessor"
             exit 1
           fi
+          node .github/scripts/verify-broker-tls.mjs public "${PREDECESSOR_IMAGE_DIGEST}" predecessor \
+            --lineage "${PREDECESSOR_LINEAGE_DIGEST}" --instance "${holder##*/}" > "${WORK_DIR}/serving-predecessor.json"
+          bash scripts/candidate-replicas.sh check "${CANDIDATE_IMAGE_DIGEST}"
           {
             echo "name=${holder##*/}"
             echo "zone=$(sed -E 's#.*/zones/([^/]+)/.*#\1#' <<<"${holder}")"
@@ -699,6 +770,7 @@ jobs:
           echo "Predecessor: ${holder##*/}"
 
       - name: Open resource-level candidate IAM
+        id: resource-iam
         env:
           CANDIDATE_IMAGE_DIGEST: ${{ needs.build-and-sign.outputs.image_digest }}
         run: |
@@ -707,6 +779,7 @@ jobs:
             --candidate-image-digest "${CANDIDATE_IMAGE_DIGEST}"
 
       - name: Open constrained project-level candidate IAM
+        id: project-iam
         env:
           CANDIDATE_IMAGE_DIGEST: ${{ needs.build-and-sign.outputs.image_digest }}
         run: |
@@ -714,7 +787,7 @@ jobs:
             --project="${GCP_PROJECT_ID}" \
             --region=us-west1 \
             --wait \
-            --update-env-vars="RECONCILE_OPERATION=grant,CANDIDATE_IMAGE_DIGEST=${CANDIDATE_IMAGE_DIGEST}"
+            --args="grant,${CANDIDATE_IMAGE_DIGEST}"
 
       - name: Create inactive successor replicas
         id: create-candidate
@@ -737,12 +810,6 @@ jobs:
           # from the zonal internal DNS name in REPLICA_PEER_URL. Every tee-env-*
           # key must be in the image's tee.launch_policy.allow_env_override, or
           # the launcher refuses to start the container.
-          for pair in "${PRIMARY_NAME}:${PRIMARY_ZONE}" "${CUSTODIAN_NAME}:${CUSTODIAN_ZONE}"; do
-            if gcloud compute instances describe "${pair%%:*}" --project="${GCP_PROJECT_ID}" --zone="${pair##*:}" >/dev/null 2>&1; then
-              echo "::error::Successor replica ${pair%%:*} already exists"
-              exit 1
-            fi
-          done
           base="tee-image-reference=${CANDIDATE_IMAGE_REF}@${CANDIDATE_IMAGE_DIGEST},tee-restart-policy=Always,tee-signed-image-repos=${CANDIDATE_IMAGE_REF}"
           extra_args=()
           if [[ "${ATTESTATION_MODE}" == "ita" ]]; then
@@ -771,6 +838,7 @@ jobs:
               --service-account="auth-broker-tee@${GCP_PROJECT_ID}.iam.gserviceaccount.com" \
               --scopes=cloud-platform \
               --tags=auth-broker-tee,auth-broker-tee-replica \
+              --description="broker-run:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
               --shielded-secure-boot \
               --shielded-vtpm \
               --shielded-integrity-monitoring \
@@ -791,36 +859,22 @@ jobs:
           fi
           echo "candidate_ip=${candidate_ip}" >> "$GITHUB_OUTPUT"
 
-      - name: Sanity-check the successor candidate
+      - name: Verify GTS and inactive candidate attestation before handoff
         env:
           SUCCESSOR_CANDIDATE_IP: ${{ steps.create-candidate.outputs.candidate_ip }}
           CANDIDATE_IMAGE_DIGEST: ${{ needs.build-and-sign.outputs.image_digest }}
+          PRIMARY_NAME: ${{ steps.activation-inputs.outputs.primary_name }}
         run: |
-          # Confidential Space VMs need 2-5 min to boot (cosign verify ->
-          # container start -> secret loading -> HTTPS bind). Poll /health
-          # until 200 before running the actual sanity assertions, with a
-          # generous 8 min cap; a real boot failure shows up as repeated
-          # connection refused and the cap fires.
-          deadline=$(( $(date +%s) + 480 ))
-          attempt=0
-          until curl -fsS --max-time 10 \
-              --resolve "oauth-tee.femled.ai:443:${SUCCESSOR_CANDIDATE_IP}" \
-              "https://oauth-tee.femled.ai/health" >/dev/null 2>&1; do
-            attempt=$((attempt + 1))
+          deadline=$(( $(date +%s) + 900 ))
+          until node .github/scripts/verify-broker-tls.mjs "${SUCCESSOR_CANDIDATE_IP}" "${CANDIDATE_IMAGE_DIGEST}" inactive \
+              --instance "${PRIMARY_NAME}" > "${WORK_DIR}/candidate-tls.json"; do
             if [[ $(date +%s) -ge ${deadline} ]]; then
-              echo "::error::candidate ${SUCCESSOR_CANDIDATE_IP} did not become reachable on https://oauth-tee.femled.ai/health within 8m (${attempt} attempts)"
+              echo "::error::candidate did not establish verified GTS HTTPS in time"
               exit 1
             fi
             sleep 15
           done
-          echo "candidate reachable after ${attempt} attempts"
-          curl -fsS --max-time 20 \
-            --resolve "oauth-tee.femled.ai:443:${SUCCESSOR_CANDIDATE_IP}" \
-            "https://oauth-tee.femled.ai/.well-known/femled-tee-governance.json" \
-            > candidate-governance.json
-          jq -e --arg digest "${CANDIDATE_IMAGE_DIGEST}" \
-            '.payload.status == "inactive" and .payload.imageDigest == $digest' candidate-governance.json >/dev/null \
-            || (echo "::error::candidate is not an inactive TEE on ${CANDIDATE_IMAGE_DIGEST}"; jq '.payload | {status, imageDigest}' candidate-governance.json; exit 1)
+          cat "${WORK_DIR}/candidate-tls.json"
 
       - name: Hand off from the predecessor
         env:
@@ -833,6 +887,7 @@ jobs:
             --stage handoff \
             --candidate-ip "${SUCCESSOR_CANDIDATE_IP}" \
             --image-digest "${CANDIDATE_IMAGE_DIGEST}" \
+            --pinned-predecessor-lineage-digest "${PREDECESSOR_LINEAGE_DIGEST}" \
             --workflow-run-id "${{ github.run_id }}" \
             --compliance-summary .compliance-results/summary.json \
             --work-dir "${WORK_DIR}" \
@@ -843,22 +898,25 @@ jobs:
       - name: Wait for the successor custodian to take custody
         env:
           SUCCESSOR_CANDIDATE_IP: ${{ steps.create-candidate.outputs.candidate_ip }}
+          CANDIDATE_IMAGE_DIGEST: ${{ needs.build-and-sign.outputs.image_digest }}
+          PRIMARY_NAME: ${{ steps.activation-inputs.outputs.primary_name }}
           CUSTODIAN_NAME: ${{ steps.activation-inputs.outputs.custodian_name }}
         run: |
           deadline=$(( $(date +%s) + 900 ))
+          lineage=$(jq -er .successorLineageDigest activation-report.json)
+          routes=$(jq -er .predecessorRouteDigest activation-report.json)
           while [[ $(date +%s) -lt ${deadline} ]]; do
-            curl -sS --max-time 15 --resolve "oauth-tee.femled.ai:443:${SUCCESSOR_CANDIDATE_IP}" \
-              https://oauth-tee.femled.ai/.well-known/femled-tee-governance.json > successor-governance.json || true
-            if jq -e --arg custodian "${CUSTODIAN_NAME}" \
-                '.payload.status == "active" and .payload.replica.peer.instanceName == $custodian and .payload.replica.peer.role == "custodian"' \
-                successor-governance.json >/dev/null 2>&1; then
-              jq '.payload | {status, epoch, replica}' successor-governance.json
+            if node .github/scripts/verify-broker-tls.mjs "${SUCCESSOR_CANDIDATE_IP}" "${CANDIDATE_IMAGE_DIGEST}" active \
+                --lineage "${lineage}" --routes "${routes}" \
+                --instance "${PRIMARY_NAME}" --custodian "${CUSTODIAN_NAME}" --extends "${PREDECESSOR_LINEAGE_DIGEST}" \
+                > "${WORK_DIR}/successor-tls.json"; then
+              cat "${WORK_DIR}/successor-tls.json"
               exit 0
             fi
-            echo "Successor custodian has not taken custody yet; sleeping 15s"
+            echo "Waiting for verified successor custody and tenant routes; sleeping 15s"
             sleep 15
           done
-          echo "::error::${CUSTODIAN_NAME} did not take custody in time"
+          echo "::error::Check ${CUSTODIAN_NAME} custody and tenant route continuity before cutover"
           exit 1
 
       - name: Move the reserved address to the successor
@@ -870,106 +928,84 @@ jobs:
           PREDECESSOR_NAME: ${{ steps.predecessor.outputs.name }}
           PREDECESSOR_ZONE: ${{ steps.predecessor.outputs.zone }}
         run: |
-          bash scripts/move-reserved-ip.sh --to "${PRIMARY_NAME}" --to-zone "${PRIMARY_ZONE}" --expect-digest "${CANDIDATE_IMAGE_DIGEST}"
+          bash scripts/move-reserved-ip.sh --to "${PRIMARY_NAME}" --to-zone "${PRIMARY_ZONE}" \
+            --expect-digest "${CANDIDATE_IMAGE_DIGEST}" --expect-holder "${PREDECESSOR_NAME}" \
+            --expect-lineage "$(jq -er .successorLineageDigest activation-report.json)" \
+            --expect-routes "$(jq -er .predecessorRouteDigest activation-report.json)" \
+            --expect-predecessor-lineage "${PREDECESSOR_LINEAGE_DIGEST}"
           predecessor_ip=$(gcloud compute instances describe "${PREDECESSOR_NAME}" --project="${GCP_PROJECT_ID}" \
             --zone="${PREDECESSOR_ZONE}" --format='value(networkInterfaces[0].accessConfigs[0].natIP)')
+          [[ -n "${predecessor_ip}" ]] || { echo "::error::Restore predecessor reachability for finalization"; exit 1; }
           echo "predecessor_ip=${predecessor_ip}" >> "$GITHUB_OUTPUT"
 
       - name: Finalize the handoff
         env:
-          SUCCESSOR_CANDIDATE_IP: ${{ steps.create-candidate.outputs.candidate_ip }}
           PREDECESSOR_IP: ${{ steps.move-address.outputs.predecessor_ip }}
         run: |
           node scripts/activate-successor.mjs \
             --stage finalize \
-            --candidate-ip "${SUCCESSOR_CANDIDATE_IP}" \
+            --pinned-predecessor-lineage-digest "${PREDECESSOR_LINEAGE_DIGEST}" \
             --predecessor-ip "${PREDECESSOR_IP}" \
             --work-dir "${WORK_DIR}"
 
-      - name: Delete the retired predecessor replicas
+      - name: Confirm retirement and retain the evidence for operator reconciliation
         env:
           PREDECESSOR_NAME: ${{ steps.predecessor.outputs.name }}
           PREDECESSOR_ZONE: ${{ steps.predecessor.outputs.zone }}
-          PREDECESSOR_IP: ${{ steps.move-address.outputs.predecessor_ip }}
         run: |
-          curl -fsS --max-time 15 --resolve "oauth-tee.femled.ai:443:${PREDECESSOR_IP}" \
-            https://oauth-tee.femled.ai/.well-known/femled-tee-governance.json > predecessor-governance.json
-          jq -e '.payload.status == "retired"' predecessor-governance.json >/dev/null \
-            || (echo "::error::the predecessor does not report retired; keeping its replicas"; exit 1)
-          old_custodian=$(jq -r '.payload.replica.peer.instanceName // empty' predecessor-governance.json)
-          gcloud compute instances delete "${PREDECESSOR_NAME}" --project="${GCP_PROJECT_ID}" --zone="${PREDECESSOR_ZONE}" --quiet
-          if [[ -n "${old_custodian}" ]]; then
-            zone=$(gcloud compute instances list --project="${GCP_PROJECT_ID}" --filter="name=${old_custodian}" --format='value(zone.basename())')
-            if [[ -n "${zone}" ]]; then
-              gcloud compute instances delete "${old_custodian}" --project="${GCP_PROJECT_ID}" --zone="${zone}" --quiet
-            fi
-          fi
+          jq -e '.status == "retired"' "${WORK_DIR}/retired-predecessor.json" >/dev/null
+          {
+            echo "## GTS successor serving; predecessor ${PREDECESSOR_NAME} (${PREDECESSOR_ZONE}) retired"
+            echo '```json'
+            cat "${WORK_DIR}/public-cutover.json"
+            echo '```'
+            echo "Verify the public lineage and custody, then approve IAM reconciliation, retirement of the old VMs and the separate CAA rollout. See GTS_ROLLOUT.md."
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Recover a failed handoff
-        if: failure()
+        if: failure() && (steps.resource-iam.outcome == 'success' || steps.resource-iam.outcome == 'failure')
         env:
           CANDIDATE_IMAGE_DIGEST: ${{ needs.build-and-sign.outputs.image_digest }}
           PRIMARY_NAME: ${{ steps.activation-inputs.outputs.primary_name }}
-          PRIMARY_ZONE: ${{ steps.activation-inputs.outputs.primary_zone }}
-          CUSTODIAN_NAME: ${{ steps.activation-inputs.outputs.custodian_name }}
-          CUSTODIAN_ZONE: ${{ steps.activation-inputs.outputs.custodian_zone }}
+          PROJECT_IAM_OUTCOME: ${{ steps.project-iam.outcome }}
           SUCCESSOR_CANDIDATE_IP: ${{ steps.create-candidate.outputs.candidate_ip }}
           PREDECESSOR_NAME: ${{ steps.predecessor.outputs.name }}
           PREDECESSOR_ZONE: ${{ steps.predecessor.outputs.zone }}
         run: |
-          delete_successors() {
-            gcloud compute instances delete "${PRIMARY_NAME}" --project="${GCP_PROJECT_ID}" --zone="${PRIMARY_ZONE}" --quiet || true
-            gcloud compute instances delete "${CUSTODIAN_NAME}" --project="${GCP_PROJECT_ID}" --zone="${CUSTODIAN_ZONE}" --quiet || true
-          }
-          revoke_candidate_iam() {
+          cleanup_inactive() {
+            # Confirm that the original primary is still active and in custody.
+            node .github/scripts/verify-broker-tls.mjs public "${PREDECESSOR_IMAGE_DIGEST}" predecessor \
+              --lineage "${PREDECESSOR_LINEAGE_DIGEST}" --instance "${PREDECESSOR_NAME}"
+            bash scripts/candidate-replicas.sh cleanup "${CANDIDATE_IMAGE_DIGEST}"
+            if [[ "${PROJECT_IAM_OUTCOME}" != skipped ]]; then
+              gcloud run jobs execute auth-broker-candidate-role-reconciler \
+                --project="${GCP_PROJECT_ID}" --region=us-west1 --wait \
+                --args="revoke,${CANDIDATE_IMAGE_DIGEST}" \
+                || echo "::error::Check partial candidate project IAM revocation"
+            fi
             node scripts/reconcile-candidate-resource-iam.mjs \
               --operation revoke \
-              --candidate-image-digest "${CANDIDATE_IMAGE_DIGEST}" || true
-            gcloud run jobs execute auth-broker-candidate-role-reconciler \
-              --project="${GCP_PROJECT_ID}" \
-              --region=us-west1 \
-              --wait \
-              --update-env-vars="RECONCILE_OPERATION=revoke,CANDIDATE_IMAGE_DIGEST=${CANDIDATE_IMAGE_DIGEST}" || true
+              --candidate-image-digest "${CANDIDATE_IMAGE_DIGEST}"
           }
-          if [[ -z "${PRIMARY_NAME}" ]]; then
-            exit 0
-          fi
-          if [[ ! -s "${WORK_DIR}/activation-complete-response.json" ]]; then
-            echo "The predecessor never entered activating_successor; deleting the successor replicas"
-            delete_successors
-            revoke_candidate_iam
+          # The readiness response is written BEFORE submitting activation-complete.
+          # A missing complete/apply reply alone cannot prove the outcome.
+          if [[ ! -s "${WORK_DIR}/activation-readiness-response.json" ]]; then
+            cleanup_inactive
             exit 0
           fi
           if ! jq -e '.activationProof' "${WORK_DIR}/activation-apply-response.json" >/dev/null 2>&1; then
             echo "No apply response: asking the candidate to decline, then aborting at the predecessor"
-            if node scripts/activate-successor.mjs --stage abort --candidate-ip "${SUCCESSOR_CANDIDATE_IP}" --work-dir "${WORK_DIR}"; then
-              delete_successors
-              revoke_candidate_iam
+            if node scripts/activate-successor.mjs --stage abort --candidate-ip "${SUCCESSOR_CANDIDATE_IP}" \
+                --pinned-predecessor-lineage-digest "${PREDECESSOR_LINEAGE_DIGEST}" --work-dir "${WORK_DIR}"; then
+              cleanup_inactive
               exit 0
             fi
-            # A candidate that refuses to decline may have applied with its
-            # reply lost: it is then the successor and must not be deleted.
-            status=$(curl -sS --max-time 15 --resolve "oauth-tee.femled.ai:443:${SUCCESSOR_CANDIDATE_IP}" \
-              https://oauth-tee.femled.ai/.well-known/femled-tee-governance.json 2>/dev/null | jq -r '.payload.status' 2>/dev/null || true)
-            if [[ "${status}" == "active" ]]; then
-              {
-                echo "## Successor applied; handoff not finished"
-                echo ""
-                echo "The successor \`${PRIMARY_NAME}\` is active (its apply reply was lost) and the predecessor \`${PREDECESSOR_NAME}\` is still activating_successor and serving."
-                echo "Nothing was deleted. Move the reserved address with \`bash scripts/move-reserved-ip.sh --to ${PRIMARY_NAME} --to-zone ${PRIMARY_ZONE} --expect-digest ${CANDIDATE_IMAGE_DIGEST}\`, then run successor-recovery.yml (stage finalize, candidate_ip ${SUCCESSOR_CANDIDATE_IP}) with this run's id; the successor serves its proof again."
-              } >> "$GITHUB_STEP_SUMMARY"
-              exit 1
-            fi
-            # Without a decline, delete the candidate (its key goes with it),
-            # wait until the pending certificate has expired plus the grace,
-            # then abort on expiry. An expired certificate can no longer be applied.
-            delete_successors
-            expires_at=$(jq -r '.successorCertificate.payload.expiresAt' "${WORK_DIR}/activation-complete-response.json")
-            wait_s=$(( $(date -d "${expires_at}" +%s) + 5 * 60 + 30 - $(date +%s) ))
-            if (( wait_s > 0 )); then sleep "${wait_s}"; fi
-            node scripts/activate-successor.mjs --stage abort --expired --work-dir "${WORK_DIR}"
-            revoke_candidate_iam
-            exit 0
+            echo "::error::Unknown handoff outcome. Preserve both replica pairs and IAM; inspect evidence before successor-recovery.yml."
+            exit 1
+          fi
+          if [[ -s "${WORK_DIR}/activation-finalize-response.json" ]]; then
+            echo "::error::Inspect the recorded finalization and retirement before cleanup."
+            exit 1
           fi
           holder=$(gcloud compute addresses describe auth-broker-tee-oauth-ip \
             --project="${GCP_PROJECT_ID}" --region=us-west1 --format='value(users[0])')
@@ -977,7 +1013,9 @@ jobs:
             echo "The successor applied and holds the address: finalizing late"
             predecessor_ip=$(gcloud compute instances describe "${PREDECESSOR_NAME}" --project="${GCP_PROJECT_ID}" \
               --zone="${PREDECESSOR_ZONE}" --format='value(networkInterfaces[0].accessConfigs[0].natIP)')
-            node scripts/activate-successor.mjs --stage finalize --candidate-ip "${SUCCESSOR_CANDIDATE_IP}" \
+            [[ -n "${predecessor_ip}" ]] || exit 1
+            node scripts/activate-successor.mjs --stage finalize \
+              --pinned-predecessor-lineage-digest "${PREDECESSOR_LINEAGE_DIGEST}" \
               --predecessor-ip "${predecessor_ip}" --work-dir "${WORK_DIR}"
             exit 0
           fi
@@ -985,7 +1023,7 @@ jobs:
             echo "## Successor applied; handoff not finished"
             echo ""
             echo "The successor \`${PRIMARY_NAME}\` is active and the predecessor \`${PREDECESSOR_NAME}\` is still activating_successor and serving."
-            echo "Nothing was deleted. Move the reserved address with \`bash scripts/move-reserved-ip.sh --to ${PRIMARY_NAME} --to-zone ${PRIMARY_ZONE} --expect-digest ${CANDIDATE_IMAGE_DIGEST}\`, then run successor-recovery.yml (stage finalize) with this run's id."
+            echo "Keep both replica pairs and IAM. Verify the address holder, GTS, custody and lineage before any move or successor-recovery.yml finalize. See GTS_ROLLOUT.md."
           } >> "$GITHUB_STEP_SUMMARY"
           exit 1
 
@@ -993,12 +1031,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: successor-activation-evidence
-          path: |
-            ${{ runner.temp }}/tee-successor-activation/
-            candidate-governance.json
-            successor-governance.json
-            predecessor-governance.json
-            activation-report.json
+          name: successor-activation-evidence-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/tee-successor-activation/
           if-no-files-found: ignore
           retention-days: 90

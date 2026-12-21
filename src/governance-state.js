@@ -1,7 +1,8 @@
 import { canonicalStringify, publicKeyFingerprint, sha256Digest } from "./canonical-json.js";
-import { getAttestedImageDigest, getAttestedImageReference, getLauncherAttestationClaims, getWifAccessToken } from "./gcp-auth.js";
+import { assertGtsLaunchPolicy, BROKER_IMAGE_REPOSITORY, verifyBrokerImage } from "./broker-image.js";
+import { getAttestedImageDigest, getAttestedImageReference, getLauncherAttestationClaims } from "./gcp-auth.js";
 import { requestAttestationToken } from "./attestation.js";
-import { getRouteRegistryStatus } from "./route-registry.js";
+import { getRouteRegistryStatus, getTenantApiRoute } from "./route-registry.js";
 import {
   buildActivationNonce,
   buildActivationReadinessNonce,
@@ -25,7 +26,7 @@ import {
   verifyLineage,
 } from "./governance-certificates.js";
 import { GOVERNANCE_SECURITY_BOUNDARY, SECRET_GOVERNANCE_CLASSIFICATION } from "./governance-boundary.js";
-import { assertBrokerWorkloadClaims, nonceMatches, verifyConfidentialSpaceAttestation } from "./confidential-space-attestation.js";
+import { ADJUDICATION_AUDIENCE, assertBrokerWorkloadClaims, nonceMatches, verifyConfidentialSpaceAttestation } from "./confidential-space-attestation.js";
 import {
   buildHealthSnapshot,
   recordActivation,
@@ -248,6 +249,8 @@ function assertEnclaveGovernanceKeyInProduction(current) {
 export async function bootstrapGenesisFromAttestedApproval({
   request,
   response,
+  manifestText,
+  configText,
   targetImageDigest = null,
   now = new Date(),
   verifyAttestation = verifyConfidentialSpaceAttestation,
@@ -284,6 +287,7 @@ export async function bootstrapGenesisFromAttestedApproval({
   }
   const reviewerAttestation = await verifyAttestation(response.attestationToken, {
     expectedNonce: payloadDigest,
+    expectedAudience: ADJUDICATION_AUDIENCE,
   });
   const reviewerImageDigest = reviewerAttestation.submods?.container?.image_digest || null;
   if (reviewerImageDigest !== current.imageDigest) {
@@ -306,14 +310,11 @@ export async function bootstrapGenesisFromAttestedApproval({
   // payload, already bound via the attestation eat_nonce == payloadDigest check),
   // so this binding -- not a regex on caller-supplied diff text -- proves the
   // running image is the genuinely reviewed self-governance genesis.
-  const imageProvenance = await readCurrentImageProvenance();
-  if (imageProvenance.sourceRevision !== payload.headSha) {
-    throw new Error("genesis bootstrap running image revision is not bound to the TEE-approved commit");
-  }
+  const imageProvenance = readCurrentImageProvenance(current.imageDigest, manifestText, configText, payload.headSha);
   if (payload.decision !== "APPROVE") {
     throw new Error("genesis bootstrap requires TEE APPROVE");
   }
-  if (payload.expiresAt && Date.parse(payload.expiresAt) <= now.getTime()) {
+  if (payload.expiresAt !== recordedExpiry || !(Date.parse(recordedExpiry) > now.getTime())) {
     throw new Error("genesis bootstrap adjudication is expired");
   }
   if (request.nonce && payload.nonce !== request.nonce) {
@@ -1064,6 +1065,7 @@ export function buildGovernanceManifestPayload() {
     routeTrustAnchorsDigest: routeRegistry.trustAnchorsDigest,
     routeBundleDigest: routeRegistry.routeBundleDigest,
     routePolicyStateDigest: getRoutePolicyStateDigest(),
+    tenantRoutesReady: routeRegistry.tenantDocumentsLoaded && acceptedRoutesPresent(current),
     modelPolicyDigest: FIRST_PRINCIPLES_MODEL_POLICY_DIGEST,
     health,
     selfHealing: {
@@ -1078,6 +1080,20 @@ export function buildGovernanceManifestPayload() {
     secretClassification: SECRET_GOVERNANCE_CLASSIFICATION,
     issuedAt: new Date().toISOString(),
   };
+}
+
+// The bundle digest includes rejected documents too. Confirm that every
+// previously accepted tenant route actually made it into the live registry.
+// Disclose only the result, never a tenant name, route or admission.
+function acceptedRoutesPresent(current) {
+  const now = Date.now();
+  return Object.values(current.transferredState.routePolicy.admittedTenants)
+    .every(({ tenant, latestAcceptedRouteVersion, latestAcceptedRouteDigest }) => {
+      if (!latestAcceptedRouteVersion) return true;
+      const route = getTenantApiRoute(tenant);
+      return route?.payload.version === latestAcceptedRouteVersion && route.payloadDigest === latestAcceptedRouteDigest
+        && Date.parse(route.payload.expiresAt) > now && Date.parse(route.admission?.expiresAt) > now;
+    });
 }
 
 function recordTenantAdmissionInState(payload, payloadDigest) {
@@ -1172,13 +1188,20 @@ function assertCandidateSelfHealingProposalIsLive(candidate) {
   }
 }
 
-export async function attestGovernanceManifest() {
-  const payload = buildGovernanceManifestPayload();
+export async function attestGovernanceManifest(tlsProof = null) {
+  // The supervisor and custody loop can update nested state while the launcher
+  // issues its token. Return exactly the snapshot whose digest it attested.
+  const manifest = buildGovernanceManifestPayload();
+  if (tlsProof) manifest.tlsProof = tlsProof;
+  const payload = structuredClone(manifest);
   const payloadDigest = sha256Digest(canonicalStringify(payload));
   return {
     payload,
     payloadDigest,
-    attestationToken: await requestAttestationToken([payloadDigest]),
+    // The ordinary /attestation route can sign caller-selected nonces, but
+    // cannot mint evidence for this dedicated audience.
+    attestationToken: await requestAttestationToken([payloadDigest], tlsProof
+      ? { audience: "https://oauth-tee.femled.ai/tls-readiness" } : {}),
     attestationBinding: "google-confidential-space-eat-nonce-sha256",
   };
 }
@@ -1195,7 +1218,7 @@ function readCurrentImageDigest() {
   try {
     return getAttestedImageDigest();
   } catch (error) {
-    if (process.env.NODE_ENV === "production" && !process.env.TEE_LOCAL_IMAGE_DIGEST) {
+    if (process.env.NODE_ENV === "production") {
       throw error;
     }
     return process.env.TEE_LOCAL_IMAGE_DIGEST || "sha256:0000000000000000000000000000000000000000000000000000000000000000";
@@ -1205,84 +1228,25 @@ function readCurrentImageDigest() {
 function readCurrentImageReference() {
   try {
     return getAttestedImageReference();
-  } catch {
+  } catch (error) {
+    if (process.env.NODE_ENV === "production") throw error;
     return process.env.TEE_LOCAL_IMAGE_REFERENCE || null;
   }
 }
 
-async function readCurrentImageProvenance() {
+function readCurrentImageProvenance(imageDigest, manifestText, configText, approvedRevision) {
   const imageReference = readCurrentImageReference();
-  const imageDigest = readCurrentImageDigest();
-  if (!imageReference || !imageDigest) {
-    throw new Error("running image reference and digest are required for genesis bootstrap");
+  if (imageDigest !== readCurrentImageDigest() || imageReference !== `${BROKER_IMAGE_REPOSITORY}@${imageDigest}`) {
+    throw new Error("Unexpected running image reference for genesis bootstrap");
   }
-  const { registry, repository } = parseImageReference(imageReference);
-  const accessToken = isExpectedArtifactRegistryImage(registry, repository) ? await getWifAccessToken() : null;
-  const manifestResp = await fetch(`https://${registry}/v2/${repository}/manifests/${imageDigest}`, {
-    headers: {
-      Accept: [
-        "application/vnd.oci.image.manifest.v1+json",
-        "application/vnd.docker.distribution.manifest.v2+json",
-      ].join(", "),
-      ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
-    },
-    signal: AbortSignal.timeout(15000),
-  });
-  if (!manifestResp.ok) {
-    throw new Error(`genesis bootstrap failed to fetch running image manifest: ${manifestResp.status}`);
-  }
-  const manifestText = await manifestResp.text();
-  const manifestDigest = sha256Digest(manifestText);
-  if (manifestDigest !== imageDigest) {
-    throw new Error(`running image manifest digest mismatch: expected ${imageDigest}, got ${manifestDigest}`);
-  }
-  const manifest = JSON.parse(manifestText);
-  const configDigest = manifest.config?.digest;
-  if (!configDigest) {
-    throw new Error("running image manifest is missing config digest");
-  }
-  const configResp = await fetch(`https://${registry}/v2/${repository}/blobs/${configDigest}`, {
-    headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : {},
-    signal: AbortSignal.timeout(15000),
-  });
-  if (!configResp.ok) {
-    throw new Error(`genesis bootstrap failed to fetch running image config: ${configResp.status}`);
-  }
-  const configBytes = Buffer.from(await configResp.arrayBuffer());
-  const fetchedConfigDigest = sha256Digest(configBytes);
-  if (fetchedConfigDigest !== configDigest) {
-    throw new Error(`running image config digest mismatch: expected ${configDigest}, got ${fetchedConfigDigest}`);
-  }
-  const config = JSON.parse(configBytes.toString("utf8"));
-  const sourceRevision = config.config?.Labels?.["org.opencontainers.image.revision"] || null;
-  if (!/^[a-f0-9]{40}$/i.test(sourceRevision || "")) {
-    throw new Error("running image config is missing org.opencontainers.image.revision");
-  }
+  const image = verifyBrokerImage({ imageDigest, manifestText, configText });
+  assertGtsLaunchPolicy(image, approvedRevision);
   return {
     imageReference,
     imageDigest,
-    sourceRevision,
-    configDigest,
+    sourceRevision: approvedRevision,
+    configDigest: image.manifest.config.digest,
   };
-}
-
-function parseImageReference(imageReference) {
-  const withoutDigest = imageReference.includes("@")
-    ? imageReference.slice(0, imageReference.indexOf("@"))
-    : imageReference;
-  const slash = withoutDigest.indexOf("/");
-  if (slash <= 0) {
-    throw new Error("running image reference must include registry/repository");
-  }
-  return {
-    registry: withoutDigest.slice(0, slash),
-    repository: withoutDigest.slice(slash + 1).replace(/:[^/:]+$/, ""),
-  };
-}
-
-function isExpectedArtifactRegistryImage(registry, repository) {
-  return registry === "us-west1-docker.pkg.dev" &&
-    repository === "prod-femled-couple-router/auth-broker/auth-broker-tee";
 }
 
 function cryptoRandomBase64Url() {
@@ -1555,7 +1519,8 @@ export function applyReplicaCustodyTransfer({
     if (`sha256:${publicKeyFingerprint(verified.currentGovernancePublicKeyPem)}` !== keyMaterial.governanceKeyId) {
       throw new Error("replica custody key is not the key the lineage names");
     }
-    if (sha256Digest(canonicalStringify(snapshot.lineage)) !== aad.lineageDigest) {
+    if (sha256Digest(canonicalStringify(snapshot.lineage)) !== aad.lineageDigest
+        || snapshot.epoch !== aad.epoch || snapshot.replicaSerial !== aad.replicaSerial) {
       throw new Error("replica custody lineage does not match its binding");
     }
     current.keyMaterial = keyMaterial;

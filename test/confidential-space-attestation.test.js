@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
 import test from "node:test";
 import {
   computeRefreshDelayMs,
@@ -12,6 +14,7 @@ import {
   isItaAttestationMode,
   LAUNCHER_SOCKET,
   requestAttestationToken,
+  requestDefaultAttestationToken,
   retryLauncherCall,
 } from "../src/attestation.js";
 import {
@@ -243,11 +246,9 @@ test("getWifAccessToken routes ITA launcher tokens to attestation-verifier-ita a
     },
     fetchImpl: async (_url, opts) => {
       capturedBody = JSON.parse(opts.body);
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({ access_token: "ya29.test-ita", expires_in: 3600 }),
-      };
+      assert.equal(opts.redirect, "error");
+      assert.ok(opts.signal);
+      return Response.json({ access_token: "ya29.test-ita", expires_in: 3600 });
     },
   });
 
@@ -287,11 +288,7 @@ test("getWifAccessToken coalesces concurrent cold-cache callers into a single IT
     fetchImpl: async () => {
       stsCalls += 1;
       await new Promise((resolve) => setTimeout(resolve, 15));
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({ access_token: "ya29.coalesced", expires_in: 3600 }),
-      };
+      return Response.json({ access_token: "ya29.coalesced", expires_in: 3600 });
     },
   };
 
@@ -333,6 +330,48 @@ test("retryLauncherCall backs off on transient 429/5xx launcher errors and fails
     /Launcher returned 400/,
   );
   assert.equal(badReqAttempts, 1);
+});
+
+test("oversized or interrupted launcher replies fail both token paths without leaking partial data", async (t) => {
+  let response;
+  t.mock.method(http, "request", (options, callback) => {
+    assert.ok(options.signal);
+    const request = new EventEmitter();
+    request.write = () => {};
+    request.end = () => callback(response);
+    return request;
+  });
+  async function* interrupted() {
+    yield "private-token";
+    throw new Error("private-token");
+  }
+  for (const issue of [() => requestDefaultAttestationToken(), () => requestAttestationToken(["challenge"])]) {
+    for (const source of [[" "], ["private-token", "x".repeat(128 * 1024)], interrupted()]) {
+      response = Object.assign(Readable.from(source), { statusCode: 200 });
+      await assert.rejects(issue(), /^Error: Invalid launcher response$/);
+    }
+    response = Object.assign(Readable.from(["private-token"]), { statusCode: 400 });
+    await assert.rejects(issue(), /^Error: Launcher returned 400$/);
+  }
+});
+
+test("a malformed or oversized STS response never enters the WIF cache", async (t) => {
+  primeWifTokenForTests(null);
+  t.after(() => {
+    primeWifTokenForTests(null);
+    primeLauncherClaimsForTests(null);
+  });
+  for (const value of [
+    { access_token: "private-token", expires_in: "invalid" },
+    { access_token: ["private-token"], expires_in: 3600 },
+    { access_token: "private-token".repeat(11000), expires_in: 3600 },
+  ]) {
+    await assert.rejects(getWifAccessToken({
+      existsSync: () => false,
+      requestDefaultToken: async () => "h.e30.s",
+      fetchImpl: async () => Response.json(value),
+    }), /^Error: Invalid WIF STS token response$/);
+  }
 });
 
 test("requestAttestationToken coalesces concurrent default calls and clears in-flight state after settlement", async () => {

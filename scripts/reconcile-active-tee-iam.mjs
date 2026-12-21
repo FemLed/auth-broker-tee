@@ -2,13 +2,10 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { canonicalStringify, sha256Digest } from "../src/canonical-json.js";
-import {
-  GENESIS_SCHEMA,
-  SUCCESSOR_SCHEMA,
-  verifyLineage,
-} from "../src/governance-certificates.js";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { verifyBrokerTls } from "../.github/scripts/verify-broker-tls.mjs";
+import { checkRetirement, validateGovernanceManifestForReconciliation } from "./verify-handoff.mjs";
+export { validateGovernanceManifestForReconciliation };
 
 const DEFAULT_TEE_URL = "https://oauth-tee.femled.ai";
 const DEFAULT_TERRAFORM_OUTPUT_PATH = "terraform/active-tee.reconciled.auto.tfvars.json";
@@ -31,6 +28,22 @@ export async function main(argv = process.argv.slice(2)) {
     activeImageDigest: decision.activeImageDigest,
     candidateImageDigests: loadCandidateImageDigests(options),
   });
+  let publicCutover = null;
+  if (options.handoffEvidence) {
+    if (terraformInputs.candidate_image_digests.length) {
+      throw new Error("Reconciliation cannot grant additional unverified candidates");
+    }
+    const read = (file) => JSON.parse(fs.readFileSync(path.join(options.handoffEvidence, file), "utf8"));
+    const predecessor = read("predecessor-governance.json");
+    validateGovernanceManifestForReconciliation(predecessor, {
+      pinnedGovernanceLineageDigest: options.pinnedPredecessorLineageDigest,
+    });
+    publicCutover = await verifyBrokerTls({
+      address: "public", state: "active", imageDigest: decision.activeImageDigest,
+      lineage: decision.lineageDigest, extends: decision.predecessorLineageDigest,
+    });
+    checkRetirement(predecessor, publicCutover, read("activation-finalize-response.json"));
+  }
 
   const report = {
     schema: REPORT_SCHEMA,
@@ -38,6 +51,7 @@ export async function main(argv = process.argv.slice(2)) {
     teeUrl: options.teeUrl,
     dryRun: !options.writeTfvarsJson,
     verifier,
+    publicCutover,
     decision,
     terraformInputs,
     writePath: options.writeTfvarsJson || null,
@@ -46,7 +60,9 @@ export async function main(argv = process.argv.slice(2)) {
   if (options.writeTfvarsJson) {
     const outputPath = path.resolve(REPO_ROOT, options.writeTfvarsJson);
     fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-    fs.writeFileSync(outputPath, renderTerraformVarsJson(terraformInputs));
+    const temp = `${outputPath}.${process.pid}.tmp`;
+    fs.writeFileSync(temp, renderTerraformVarsJson(terraformInputs), { mode: 0o600, flag: "wx" });
+    fs.renameSync(temp, outputPath);
   }
 
   console.log(JSON.stringify(report, null, 2));
@@ -58,6 +74,8 @@ export function parseArgs(argv) {
     expectedImageDigest: "",
     pinnedGovernanceLineageDigest: "",
     pinnedPredecessorLineageDigest: "",
+    pinnedRulesDigest: "",
+    handoffEvidence: "",
     minGovernanceEpoch: 0,
     requireSuccessorLineage: false,
     candidateImageDigests: [],
@@ -82,6 +100,8 @@ export function parseArgs(argv) {
     else if (arg === "--expected-image-digest") options.expectedImageDigest = requireDigest(next(), arg);
     else if (arg === "--pinned-governance-lineage-digest") options.pinnedGovernanceLineageDigest = requireDigest(next(), arg);
     else if (arg === "--pinned-predecessor-lineage-digest") options.pinnedPredecessorLineageDigest = requireDigest(next(), arg);
+    else if (arg === "--pinned-rules-digest") options.pinnedRulesDigest = requireDigest(next(), arg);
+    else if (arg === "--handoff-evidence") options.handoffEvidence = next();
     else if (arg === "--min-governance-epoch") options.minGovernanceEpoch = numberArg(arg, next());
     else if (arg === "--require-successor-lineage") options.requireSuccessorLineage = true;
     else if (arg === "--candidate-image-digest") options.candidateImageDigests.push(requireDigest(next(), arg));
@@ -99,78 +119,16 @@ export function parseArgs(argv) {
   if (!options.help && !hasLineageOrImagePin(options)) {
     throw new Error("reconciliation requires --expected-image-digest, a lineage pin, or --allow-unpinned-active");
   }
-  return options;
-}
-
-export function validateGovernanceManifestForReconciliation(manifest, {
-  expectedImageDigest = "",
-  pinnedGovernanceLineageDigest = "",
-  pinnedPredecessorLineageDigest = "",
-  minGovernanceEpoch = 0,
-  requireSuccessorLineage = false,
-} = {}) {
-  if (!manifest?.payload || !manifest.payloadDigest) {
-    throw new Error("governance manifest missing payload or payloadDigest");
-  }
-  const payloadDigest = sha256Digest(canonicalStringify(manifest.payload));
-  if (payloadDigest !== manifest.payloadDigest) {
-    throw new Error(`manifest payloadDigest mismatch: expected ${payloadDigest}, got ${manifest.payloadDigest}`);
-  }
-  if (manifest.payload.status !== "active") {
-    throw new Error(`governance status must be active, got ${JSON.stringify(manifest.payload.status)}`);
-  }
-  const activeImageDigest = requireDigest(manifest.payload.imageDigest, "manifest imageDigest");
-  if (expectedImageDigest && activeImageDigest !== expectedImageDigest) {
-    throw new Error(`active image digest ${activeImageDigest} does not match expected ${expectedImageDigest}`);
-  }
-  if (!Array.isArray(manifest.payload.lineage) || manifest.payload.lineage.length === 0) {
-    throw new Error("governance lineage missing");
-  }
-  const lineageDigest = sha256Digest(canonicalStringify(manifest.payload.lineage));
-  if (lineageDigest !== manifest.payload.lineageDigest) {
-    throw new Error(`lineageDigest mismatch: expected ${lineageDigest}, got ${manifest.payload.lineageDigest}`);
-  }
-  if (pinnedGovernanceLineageDigest && lineageDigest !== pinnedGovernanceLineageDigest) {
-    throw new Error(`lineageDigest ${lineageDigest} does not match pinned ${pinnedGovernanceLineageDigest}`);
-  }
-
-  const lineage = verifyLineage(manifest.payload.lineage);
-  if (manifest.payload.epoch !== lineage.currentEpoch) {
-    throw new Error(`governance epoch mismatch: lineage has ${lineage.currentEpoch}, manifest has ${manifest.payload.epoch}`);
-  }
-  if (lineage.currentEpoch < minGovernanceEpoch) {
-    throw new Error(`governance epoch ${lineage.currentEpoch} is below required minimum ${minGovernanceEpoch}`);
-  }
-  const mustExtendPredecessor = requireSuccessorLineage || Boolean(pinnedPredecessorLineageDigest);
-  if (mustExtendPredecessor && manifest.payload.lineage.length < 2) {
-    throw new Error("replacement reconciliation requires successor lineage");
-  }
-  if (pinnedPredecessorLineageDigest) {
-    const predecessorLineageDigest = sha256Digest(canonicalStringify(manifest.payload.lineage.slice(0, -1)));
-    if (predecessorLineageDigest !== pinnedPredecessorLineageDigest) {
-      throw new Error(`predecessor lineage digest ${predecessorLineageDigest} does not match pinned ${pinnedPredecessorLineageDigest}`);
+  if (!options.help && (options.writeTfvarsJson || options.handoffEvidence)) {
+    if (options.skipVerifier || options.allowUnpinnedActive || options.teeUrl !== DEFAULT_TEE_URL
+        || options.verifierBin || options.verifierDir !== "verifier"
+        || !options.expectedImageDigest || !options.pinnedPredecessorLineageDigest
+        || !options.pinnedGovernanceLineageDigest || !options.pinnedRulesDigest || !options.handoffEvidence) {
+      throw new Error("Verified cutover requires the public broker, verifier, image, both lineage pins, rules and --handoff-evidence");
     }
+    options.requireSuccessorLineage = true;
   }
-
-  const currentImageDigest = currentLineageImageDigest(lineage.certificates.at(-1));
-  if (currentImageDigest !== activeImageDigest) {
-    throw new Error(`lineage current image digest ${currentImageDigest} does not match manifest ${activeImageDigest}`);
-  }
-  const currentGovernanceKeyId = currentLineageGovernanceKeyId(lineage.certificates.at(-1));
-  if (manifest.payload.governanceKeyId !== currentGovernanceKeyId) {
-    throw new Error(`governanceKeyId mismatch: lineage has ${currentGovernanceKeyId}, manifest has ${manifest.payload.governanceKeyId}`);
-  }
-
-  return {
-    status: "accepted",
-    activeImageDigest,
-    lineageDigest,
-    predecessorLineageDigest: manifest.payload.lineage.length > 1
-      ? sha256Digest(canonicalStringify(manifest.payload.lineage.slice(0, -1)))
-      : null,
-    epoch: lineage.currentEpoch,
-    governanceKeyId: manifest.payload.governanceKeyId || null,
-  };
+  return options;
 }
 
 export function buildTerraformInputs({ activeImageDigest, candidateImageDigests = [] } = {}) {
@@ -197,6 +155,7 @@ function runExistingVerifier(options, activeImageDigest) {
   if (options.pinnedPredecessorLineageDigest) {
     args.push("--pinned-predecessor-lineage-digest", options.pinnedPredecessorLineageDigest);
   }
+  if (options.pinnedRulesDigest) args.push("--pinned-rules-digest", options.pinnedRulesDigest);
   if (options.requireSuccessorLineage || options.pinnedPredecessorLineageDigest) {
     args.push("--require-successor-lineage");
   }
@@ -212,7 +171,7 @@ function runExistingVerifier(options, activeImageDigest) {
     encoding: "utf8",
   });
   if (result.status !== 0) {
-    throw new Error(`verifier failed (${result.status}): ${result.stderr || result.stdout}`);
+    throw new Error(`Verifier failed (${result.status}); check the image, compliance and lineage pins`);
   }
   return {
     status: "passed",
@@ -221,10 +180,9 @@ function runExistingVerifier(options, activeImageDigest) {
 }
 
 async function fetchJson(url) {
-  const response = await fetch(url, { signal: AbortSignal.timeout(60_000) });
-  const text = await response.text();
-  if (!response.ok) throw new Error(`${url} returned ${response.status}: ${text}`);
-  return JSON.parse(text);
+  const response = await fetch(url, { signal: AbortSignal.timeout(60_000), redirect: "error" });
+  if (!response.ok) throw new Error(`Manifest request failed (${response.status})`);
+  return response.json().catch(() => { throw new Error("Invalid governance response"); });
 }
 
 function loadCandidateImageDigests(options) {
@@ -236,18 +194,6 @@ function loadCandidateImageDigests(options) {
     ...fromArgs,
     ...(Array.isArray(parsed.candidate_image_digests) ? parsed.candidate_image_digests : []),
   ]);
-}
-
-function currentLineageImageDigest(certificate) {
-  if (certificate?.schema === GENESIS_SCHEMA) return requireDigest(certificate.imageDigest, "genesis imageDigest");
-  if (certificate?.schema === SUCCESSOR_SCHEMA) return requireDigest(certificate.candidateImageDigest, "successor candidateImageDigest");
-  throw new Error(`unexpected terminal lineage schema ${certificate?.schema}`);
-}
-
-function currentLineageGovernanceKeyId(certificate) {
-  if (certificate?.schema === GENESIS_SCHEMA) return requireDigest(certificate.governanceKeyId, "genesis governanceKeyId");
-  if (certificate?.schema === SUCCESSOR_SCHEMA) return requireDigest(certificate.successorGovernanceKeyId, "successor governanceKeyId");
-  throw new Error(`unexpected terminal lineage schema ${certificate?.schema}`);
 }
 
 function parseDigestList(value, label) {
@@ -294,10 +240,13 @@ function usage() {
 Fetches the live TEE governance manifest, verifies the active successor evidence,
 and emits Terraform variable input that promotes the active image digest.
 
-Safety pins (at least one required unless --allow-unpinned-active is set):
+Writes require the public URL, all four pins, a successful verifier, fresh GTS
+and custodian evidence, and the signed handoff. Dry runs can use fewer pins.
   --expected-image-digest <sha256>              Exact active image digest expected after handoff.
   --pinned-predecessor-lineage-digest <sha256>  Require lineage to extend this predecessor digest.
   --pinned-governance-lineage-digest <sha256>   Require exact current lineage digest.
+  --pinned-rules-digest <sha256>                Pin the signed build's compliance rules.
+  --handoff-evidence <dir>                      Directory with predecessor and finalization evidence.
 
 Options:
   --tee-url <url>                               Default: ${DEFAULT_TEE_URL}
@@ -308,14 +257,14 @@ Options:
   --terraform-input-json <path>                 Existing JSON tfvars input to read candidate list from.
   --write-tfvars-json <path>                    Write reconciled JSON tfvars to path.
   --write-default-tfvars-json                   Write ${DEFAULT_TERRAFORM_OUTPUT_PATH}.
-  --verifier-bin <path>                         Existing verifier binary. Default: go run . in verifier/.
-  --verifier-dir <path>                         Verifier source directory. Default: verifier
-  --skip-verifier                               Unit-test/local-only escape hatch; leaves attestation unchecked.
-  --allow-unpinned-active                       Permit reconciliation without an image or lineage pin.
+  --verifier-bin <path>                         Diagnostic dry run only. Writes run go run . in verifier/.
+  --verifier-dir <path>                         Diagnostic dry run only. Default: verifier
+  --skip-verifier                               Diagnostic dry run only; attestation unchecked.
+  --allow-unpinned-active                       Diagnostic dry run only; no image or lineage pin.
 `;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch((error) => {
     console.error(error.message);
     process.exit(1);

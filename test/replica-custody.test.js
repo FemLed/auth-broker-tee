@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Readable } from "node:stream";
-import { createInMemoryGovernanceKeyMaterial, signGovernancePayload } from "../src/governance-crypto.js";
+import { createInMemoryGovernanceKeyMaterial, PROMOTION_AUDIENCE, promotionAad, signGovernancePayload } from "../src/governance-crypto.js";
 import { signRetirementCertificate } from "../src/governance-certificates.js";
 import {
   getGovernanceState,
@@ -37,6 +37,7 @@ import {
 import {
   handleReplicaCustodyChallenge,
   handleReplicaCustodyRequest,
+  handleReplicaManifest,
   handleReplicaPromote,
   resetGovernanceRouteSecurityForTests,
   setGovernanceOidcVerifierForTests,
@@ -63,6 +64,12 @@ function createHarness(t) {
 
   const harness = {
     traffic,
+    // The caller only gets a redacted HTTP status. Check the refusal reason
+    // at the simulated peer, without requiring it in logs or public health.
+    async expectRefusal(request, reason) {
+      await assert.rejects(request, /returned 409/);
+      assert.match(JSON.parse(traffic.at(-1).response).error, reason);
+    },
     advance(ms) {
       clock += ms;
     },
@@ -227,9 +234,72 @@ test("a fresh replica pulls custody from the primary and becomes its custodian",
   assert.equal(a.state.replicaPeer.instanceName, B_INSTANCE);
   assert.equal(a.state.replicaPeer.role, "custodian");
   assert.equal(a.state.replicaPeer.syncUrl, `http://${B_ADDRESS}:8080`);
+  assert.equal(a.state.replicaHealth.lastAcknowledgedAt, null);
+  await harness.as("a", () => sendHeartbeatToPeer());
+  assert.ok(a.state.replicaHealth.lastAcknowledgedAt);
+  assert.equal(a.state.replicaHealth.peerSerial, b.state.replicaSerial);
   for (const exchange of harness.traffic) {
     assert.doesNotMatch(exchange.request + exchange.response, /PRIVATE KEY/);
   }
+});
+
+test("a lost custody transfer cannot be mistaken for an acknowledgment at cutover", async (t) => {
+  const harness = createHarness(t);
+  const { a, b } = addPrimaryAndCustodian(harness);
+  harness.tamper = (pathname, result) => pathname === "/replica/custody-request" ? {} : result;
+  await assert.rejects(harness.as("b", () => pullCustodyFromPeer({ config: b.config })));
+  assert.equal(a.state.replicaPeer.instanceName, B_INSTANCE);
+  assert.equal(b.state.status, "inactive");
+  await assert.rejects(harness.as("a", () => sendHeartbeatToPeer()));
+  assert.equal(a.state.replicaHealth.lastAcknowledgedAt, null);
+});
+
+test("a late reply from the old activation key cannot confirm a replacement custodian", async (t) => {
+  const harness = createHarness(t);
+  const { a } = await enrolledPair(harness);
+  const replacement = createInMemoryGovernanceKeyMaterial();
+  harness.tamper = (path, result) => {
+    if (path === "/replica/heartbeat") {
+      a.state.replicaPeer = { ...a.state.replicaPeer, activationKeyId: replacement.activationKeyId,
+        activationPublicKeyPem: replacement.activationPublicKeyPem };
+    }
+    return result;
+  };
+  await assert.rejects(harness.as("a", () => sendHeartbeatToPeer()), /binding verification/);
+  assert.equal(a.state.replicaHealth.lastAcknowledgedAt, null);
+});
+
+test("only a matching heartbeat state can mark custody ready; a newer sync wins a race", async (t) => {
+  const harness = createHarness(t);
+  const { a, b } = await enrolledPair(harness);
+  b.state.status = "activating_successor";
+  await assert.rejects(harness.as("a", () => sendHeartbeatToPeer()), /out of sync/);
+  assert.equal(a.state.replicaHealth.lastAcknowledgedAt, null);
+  b.state.status = "active";
+  await harness.as("a", () => superviseOnce({ config: a.config }));
+  assert.ok(a.state.replicaHealth.lastAcknowledgedAt);
+  harness.tamper = async (path, result) => {
+    if (path === "/replica/heartbeat") {
+      harness.advance(1000);
+      await replicateGovernanceState();
+    }
+    return result;
+  };
+  assert.equal(await harness.as("a", () => sendHeartbeatToPeer()), null);
+  assert.equal(a.state.replicaHealth.peerSerial, a.state.replicaSerial);
+  assert.equal(a.state.replicaHealth.peerSerial, b.state.replicaSerial);
+});
+
+test("a newly received heartbeat during the failover probes blocks promotion", async (t) => {
+  const harness = createHarness(t);
+  const { a, b } = await enrolledPair(harness);
+  harness.advance(PROMOTION_QUIET_MS + 1000);
+  a.down = true;
+  setReplicaCustodyDependenciesForTests({
+    sleeper: async () => { await harness.as("a", () => sendHeartbeatToPeer()); },
+  });
+  await assert.rejects(harness.as("b", () => promoteToPrimary({ config: b.config })), /made contact/);
+  assert.equal(b.state.replicaRole, "custodian");
 });
 
 test("custody goes only to the configured peer instance", async (t) => {
@@ -237,7 +307,7 @@ test("custody goes only to the configured peer instance", async (t) => {
   harness.add("a", { instanceName: A_INSTANCE, address: A_ADDRESS, genesis: true, peer: { instanceName: B_INSTANCE, address: B_ADDRESS } });
   const c = harness.add("c", { instanceName: "auth-broker-tee-c-bc6e49d016f4", address: "10.138.0.13", peer: { instanceName: A_INSTANCE, address: A_ADDRESS } });
 
-  await assert.rejects(
+  await harness.expectRefusal(
     harness.as("c", () => pullCustodyFromPeer({ config: c.config })),
     /not the configured peer/,
   );
@@ -250,7 +320,7 @@ test("a replica with no configured peer re-keys nobody", async (t) => {
   const { a, b } = addPrimaryAndCustodian(harness);
   a.config.peerInstance = null;
 
-  await assert.rejects(
+  await harness.expectRefusal(
     harness.as("b", () => pullCustodyFromPeer({ config: b.config })),
     /no configured peer/,
   );
@@ -263,7 +333,7 @@ test("custody is refused to a replica of a different image", async (t) => {
   const { b } = addPrimaryAndCustodian(harness);
   b.state.imageDigest = `sha256:${"1".repeat(64)}`;
 
-  await assert.rejects(
+  await harness.expectRefusal(
     harness.as("b", () => pullCustodyFromPeer({ config: b.config })),
     /different image/,
   );
@@ -412,7 +482,7 @@ test("a retired custodian re-keys nobody", async (t) => {
 
   const restarted = harness.add("a", { instanceName: A_INSTANCE, address: A_ADDRESS, peer: { instanceName: B_INSTANCE, address: B_ADDRESS } });
   restarted.config.bootRole = "primary";
-  await assert.rejects(
+  await harness.expectRefusal(
     harness.as("a", () => pullCustodyFromPeer({ config: restarted.config })),
     /does not hold the lineage key/,
   );
@@ -428,7 +498,7 @@ test("a restarted primary is re-keyed by its custodian after silence and fences 
   restarted.config.bootRole = "primary";
 
   // Before the quiet period elapses, the custodian refuses to re-key a primary.
-  await assert.rejects(
+  await harness.expectRefusal(
     harness.as("a", () => pullCustodyFromPeer({ config: restarted.config })),
     /re-keying a primary is allowed after/,
   );
@@ -488,7 +558,7 @@ test("an old primary that survives a promotion can commit nothing", async (t) =>
   await harness.as("b", () => promoteToPrimary({ config: b.config }));
   a.down = false;
 
-  await assert.rejects(
+  await harness.expectRefusal(
     harness.as("a", () => issueTenantAdmissionCertificate(tenantAdmissionFields())),
     /only a custodian accepts/,
   );
@@ -514,7 +584,7 @@ test("a custodian serves no public routes until promoted", async (t) => {
 
 test("replica custody endpoints refuse public callers and promotion requires the failover workflow", async (t) => {
   const harness = createHarness(t);
-  addPrimaryAndCustodian(harness);
+  await enrolledPair(harness);
   resetGovernanceRouteSecurityForTests();
   t.after(() => resetGovernanceRouteSecurityForTests());
 
@@ -540,8 +610,33 @@ test("replica custody endpoints refuse public callers and promotion requires the
   });
   await harness.as("b", async () => {
     const unauthenticated = createMockResponse();
-    await handleReplicaPromote(replicaRequest({ body: {}, remoteAddress: "198.51.100.42" }), unauthenticated);
+    const remoteAddress = "198.51.100.42";
+    await handleReplicaPromote(replicaRequest({ body: {}, authorization: "Bearer failover-workflow", remoteAddress }), unauthenticated);
     assert.equal(unauthenticated.statusCode, 401);
+    assert.equal(seen.length, 0);
+    const manifest = createMockResponse();
+    const request = replicaRequest({ method: "GET", remoteAddress });
+    const challenge = "a".repeat(43);
+    request.url = `/replica/manifest?promotionChallenge=${challenge}`;
+    await handleReplicaManifest(request, manifest);
+    const { payload, payloadDigest, attestationToken } = JSON.parse(manifest.body);
+    assert.equal(payload.challenge, challenge);
+    assert.equal(JSON.parse(attestationToken).audience, PROMOTION_AUDIENCE);
+    assert.equal(JSON.parse(attestationToken).nonce, payloadDigest);
+    const sender = createInMemoryGovernanceKeyMaterial();
+    const seal = (aad) => sender.encryptStateFor(payload.activationPublicKeyPem, { token: "failover-workflow" }, aad);
+    const wrongLineage = createMockResponse();
+    const altered = { ...promotionAad(payload), lineageDigest: "wrong" };
+    await handleReplicaPromote(replicaRequest({ body: { envelope: seal(altered) }, remoteAddress }), wrongLineage);
+    assert.equal(wrongLineage.statusCode, 401);
+    assert.equal(seen.length, 0);
+    const envelope = seal(promotionAad(payload));
+    assert.doesNotMatch(JSON.stringify(envelope), /failover-workflow/);
+    const tooSoon = createMockResponse();
+    await handleReplicaPromote(replicaRequest({ body: { envelope }, remoteAddress }), tooSoon);
+    assert.equal(tooSoon.statusCode, 409);
+    assert.match(tooSoon.body, /promotion is allowed after/);
+    assert.doesNotMatch(tooSoon.body, /failover-workflow/);
     assert.equal(getGovernanceState().replicaRole, "custodian");
   });
   assert.deepEqual(seen.at(-1).workflowRefs, ["FemLed/auth-broker-tee/.github/workflows/replica-failover.yml@refs/heads/master"]);
@@ -584,7 +679,7 @@ test("custody refuses a duplicate instance name running in a different GCE zone"
     peer: { instanceName: A_INSTANCE, address: A_ADDRESS, zone: DEFAULT_ZONE },
   });
 
-  await assert.rejects(
+  await harness.expectRefusal(
     harness.as("rogue", () => pullCustodyFromPeer({ config: rogue.config })),
     /not the configured peer zone/,
   );
@@ -603,7 +698,7 @@ test("custodian refuses to re-key a primary while the existing primary is still 
   });
   harness.advance(PROMOTION_QUIET_MS + 1000);
 
-  await assert.rejects(
+  await harness.expectRefusal(
     harness.as("rogue-primary", () => pullCustodyFromPeer({ config: roguePrimary.config })),
     /still serving; re-keying a primary refused/,
   );

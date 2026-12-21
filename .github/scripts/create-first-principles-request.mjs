@@ -28,15 +28,10 @@ if (!baseSha || /^0{40}$/.test(baseSha)) {
 }
 
 const summaryPath = ".compliance-results/summary.json";
-const complianceSummary = fs.existsSync(summaryPath)
+const complianceSummary = eventName === "push"
   ? fs.readFileSync(summaryPath, "utf8")
   : "{}";
-let complianceRulesDigest = null;
-try {
-  complianceRulesDigest = JSON.parse(complianceSummary).compliance_rules_digest || null;
-} catch {
-  complianceRulesDigest = null;
-}
+const complianceRulesDigest = JSON.parse(complianceSummary).compliance_rules_digest || null;
 
 const request = {
   repository,

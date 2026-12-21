@@ -16,8 +16,8 @@ If you are not technical, forward this document to your security team.
 4. The `log_redirect` launch policy is active (operator cannot capture logs).
 5. The `allow_cmd_override` launch policy is active (operator cannot change
    the container entrypoint).
-6. TLS terminates inside the TEE -- the load balancer sees only encrypted
-   bytes.
+6. TLS terminates inside the TEE. For the GTS successor, the certificate
+   observed at the reserved IP must match the fresh attested fingerprint.
 7. **The image was built by the canonical GitHub Actions workflow on
    `master`, signed by Sigstore (keyless, public Rekor entry), AND
    signed by a GCP KMS key whose `cloudkms.signer` IAM is granted only
@@ -26,19 +26,15 @@ If you are not technical, forward this document to your security team.
    is the public-transparency layer the standalone verifier checks
    (Step 4). The KMS signature is what Confidential Space's launcher
    and WIF attribute-condition mechanically check (Step 5).
-   Confidential Space launch enforcement and WIF token-mint
-   enforcement are gated by the
-   `enforce_signed_image_at_launch` and `enforce_signed_image_in_wif`
-   variables in `terraform.tfvars`; those toggles are `true` in the
-   live deployment described here. Verify by reading the production
-   `terraform.tfvars`.
+   Inspect the actual launcher metadata, attestation and both live WIF
+   provider conditions. Terraform requires both signature settings.
 8. **The image can only be approved and signed after TEE-owned FemLed
    First Principles adjudication.** The live broker exposes
    `POST /first-principles/adjudicate`, calls Vertex AI Gemini through
    `@google/genai` from inside the TEE, and returns a canonical verdict
    bound to a Google Confidential Space attestation token whose `eat_nonce`
    is the verdict payload digest. The GitHub workflow verifies that
-   attestation-bound verdict before PR auto-approval or push-side image
+   attestation-bound verdict for the PR check and before push-side image
    signing. GitHub-orchestrated governance POST endpoints require a GitHub
    Actions OIDC token for audience `https://oauth-tee.femled.ai/governance`
    from the canonical `build-and-attest.yml` workflow on `master`; public
@@ -112,17 +108,23 @@ Review the source code at the commit you want to verify. Confirm:
 - [ ] `Dockerfile` -- Base image pinned by SHA-256 digest (not a mutable tag).
 - [ ] `src/server.js` -- TLS server created with `https.createServer()` from
       in-memory material only.
-- [ ] `src/acme-renewal.js` + `src/tls-material.js` -- the TLS private key is
-      minted in-enclave via ACME DNS-01 on every cold boot and lives ONLY in
-      process memory. It is EPHEMERAL: nothing is sealed to KMS or written to
-      GCS/Secret Manager/disk, so a GCP project/org IAM owner has no ciphertext
-      to decrypt. Renewals rotate in place via `server.setSecureContext()`; a
-      non-secret mint ledger (`src/tls-mint-log.js`, timestamps only) guards the
-      Let's Encrypt weekly limit against reboot loops.
+- [ ] `src/gts-eab.js` -- each order obtains an External Account Binding
+      through `getWifAccessToken()` and the fixed Public CA project. Check
+      the production directory `https://dv.acme-v02.api.pki.goog/directory`,
+      the nested MAC encoding, bounded response handling and redacted errors.
+- [ ] `src/acme-renewal.js` -- a new ephemeral account and independent leaf
+      key per order; same-origin ACME requests; a pending DNS-01 challenge
+      for exactly `oauth-tee.femled.ai`; all four peers approve and reload the
+      same signed TXT change before validation. Cleanup removes that value.
+      No weekly counter, persistent account, alternative CA or secret writes.
+- [ ] `src/gts-certificate.js` and `src/tls-material.js` -- verify the exact
+      SAN, server usage, validity, key match and signatures to a bundled GTS
+      root before adoption. Rotation uses `server.setSecureContext()`. A
+      custodian stops renewal and discards any public listener and key.
 - [ ] `src/first-principles-adjudication.js` -- The adjudication endpoint
       verifies GitHub Actions OIDC, binds the signed verdict to the exact
       repo/head SHA/diff digest/compliance digest/workflow run/nonce, and
-      signs with the TEE-held key.
+      requests a launcher attestation for the dedicated decision audience.
 - [ ] `src/vertex-gemini.js` -- Gemini requests use `@google/genai` with
       Vertex AI and attestation-bound GCP credentials, never a static API key.
 - [ ] `src/first-principles-review.js` -- The policy preserves FemLed's
@@ -175,8 +177,9 @@ cd auth-broker-tee
 # Check out the commit you audited in Step 1
 git checkout <commit-or-tag>
 
-# Create a docker-container builder (matches Cloud Build's environment)
-docker buildx create --name repro --driver docker-container --use
+# Match the GitHub Actions builder and the reviewed Git revision.
+docker buildx create --name repro --driver docker-container \
+  --driver-opt image=moby/buildkit:buildx-stable-1
 
 # Reproducible build
 docker buildx build \
@@ -186,11 +189,12 @@ docker buildx build \
   --sbom=false \
   --no-cache \
   --build-arg SOURCE_DATE_EPOCH=0 \
-  --output type=docker,rewrite-timestamp=true,unpack=false,oci-mediatypes=false \
-  -t local-verify .
+  --build-arg COMMIT_SHA="$(git rev-parse HEAD)" \
+  --output type=oci,dest=../broker-verify.tar,rewrite-timestamp=true,oci-mediatypes=false \
+  --metadata-file ../broker-verify.json .
 
-# Record the digest
-LOCAL_DIGEST=$(docker inspect --format='{{.Id}}' local-verify)
+# Record the platform manifest digest. Docker's image ID is the config digest.
+LOCAL_DIGEST=$(jq -er '."containerimage.digest"' ../broker-verify.json)
 echo "Your locally-built digest: $LOCAL_DIGEST"
 ```
 
@@ -198,13 +202,14 @@ echo "Your locally-built digest: $LOCAL_DIGEST"
 
 | Flag | Purpose |
 |---|---|
-| `--platform linux/amd64` | Matches the Cloud Build target architecture |
+| `--platform linux/amd64` | Matches the GitHub Actions target architecture |
 | `--provenance=false` | Prevents BuildKit from wrapping the image in a manifest list with attestation manifests (which changes the digest) |
 | `--sbom=false` | Same -- prevents SBOM attestation manifest |
 | `--no-cache` | Forces a clean build with no stale layers |
 | `--build-arg SOURCE_DATE_EPOCH=0` | Sets the reference timestamp for `rewrite-timestamp` |
-| `--builder repro` | Uses the `docker-container` builder, which runs the same BuildKit version as Cloud Build (`moby/buildkit:buildx-stable-1`) |
-| `--output type=docker,rewrite-timestamp=true,unpack=false` | Rewrites all file timestamps in every layer to the `SOURCE_DATE_EPOCH` value, eliminating non-determinism from `npm ci` and other build steps |
+| `--builder repro` | Uses the workflow's BuildKit image. Record its resolved digest when reproducing a specific build. |
+| `--build-arg COMMIT_SHA` | Sets the source revision label checked during activation. |
+| `--output type=oci,...,oci-mediatypes=false` | Writes a local archive with registry-compatible Docker manifest media types and normalized timestamps. |
 
 Keep this digest. You will compare it in Step 3.
 
@@ -267,13 +272,40 @@ After verifying the signature, inspect the following claims:
 |---|---|---|
 | `submods.container.image_digest` | Matches `$LOCAL_DIGEST` from Step 2 | The audited source code is what's running |
 | `dbgstat` | `disabled-since-boot` | Production image. No SSH access possible. |
-| `swname` | `CONFIDENTIAL_SPACE` | Running on Confidential Space (AMD SEV TEE) |
+| `swname` | `CONFIDENTIAL_SPACE` | Confidential Space workload |
 | `submods.container.cmd_override` | Empty (`[]`) or absent | Entrypoint has not been tampered with |
-| `submods.container.env_override` | No unexpected variables | No unexpected environment variables injected |
+| `submods.container.env_override` | Only `REPLICA_ROLE`, `REPLICA_PEER_URL`, `REPLICA_PEER_INSTANCE` | TLS and OAuth policy remain fixed |
+| `submods.container.image_signatures` | Approved KMS `key_id` and `ECDSA_P256_SHA256` | Launcher verified the expected signature |
 
 If `image_digest` matches your locally-built digest and all other claims
 pass, the code you audited in Step 1 is provably what is running inside
 the sealed environment.
+
+### Verify GTS HTTPS and custody
+
+From the repository root, use independently accepted pins for the intended
+successor, its immediate predecessor, and the two VM names. At cutover, set
+`ROUTES` to the `routeDigest` from the verified serving predecessor.
+
+```bash
+node .github/scripts/verify-broker-tls.mjs public "$IMAGE" active \
+  --lineage "$LINEAGE" --extends "$PREVIOUS_LINEAGE" --routes "$ROUTES" \
+  --instance "$PRIMARY" --custodian "$CUSTODIAN"
+```
+
+This connects with `oauth-tee.femled.ai` as the TLS name and a trust store
+limited to bundled GTS roots. The exact SAN and expiry must agree with the
+served certificate and `/health` must report `google_trust_services` and
+adopted material. A new random `tlsChallenge` binds the leaf fingerprint,
+image, keys and signed lineage to the launcher attestation under
+`https://oauth-tee.femled.ai/tls-readiness`. Check `lastAcknowledgedAt` and
+the matching replica serial. `--extends` also requires the successor to
+have loaded its tenant routes, including every previously accepted version.
+`--routes` checks that the trust anchors, route bundle and admission policy
+still match. Omit this historical pin for routine verification after
+authorized route updates resume. An inactive candidate can prove its TLS identity
+before it receives the lineage; use `inactive` and its temporary IP only for
+that preflight. See [GTS_ROLLOUT.md](GTS_ROLLOUT.md) for the epoch-1 exception.
 
 ### Verify the Broker Policy Manifest
 
@@ -328,7 +360,9 @@ Sigstore signature + Fulcio cert + Rekor lookup. See
 ### Run the verifier
 
 ```bash
-./verifier
+./verifier --pinned-image-digest "$IMAGE" --pinned-rules-digest "$RULES" \
+  --pinned-governance-lineage-digest "$LINEAGE" \
+  --pinned-predecessor-lineage-digest "$PREVIOUS_LINEAGE" --require-successor-lineage
 ```
 
 This:
@@ -345,10 +379,12 @@ This:
 6. Runs `cosign verify-attestation` to fetch the in-toto compliance
    predicate, confirms `overall_status: passed`, and prints the rules
    digest.
-7. Confirms the build workflow required a signed TEE First Principles
-   adjudication before signing the image.
-8. Optionally asserts the rules digest equals a value you pinned with
-   `--pinned-rules-digest`.
+7. Verifies the signed governance lineage and supplied pins.
+
+Separately, `.github/scripts/verify-successor-build.mjs` checks the exact
+signed push attempt, its full compliance summary, reproducible builds, KMS
+fingerprint and First Principles reviewer image, lineage, prompt and approval
+digest. Perform this check before admitting the image for DNS-01.
 
 Exit 0 means the entire chain validated. Exit 1 means something in the
 chain failed; the JSON output names the failing step. Exit 2 means a
@@ -378,7 +414,7 @@ FemLed cannot edit the cron entry. Hook the failure path into whatever
 paging system you use.
 
 ```cron
-*/15 * * * * /usr/local/bin/verifier --pinned-rules-digest sha256:... --fail-on-skip || curl -X POST $WEBHOOK
+*/15 * * * * /usr/local/bin/verifier --pinned-image-digest "$IMAGE" --pinned-rules-digest "$RULES" --pinned-governance-lineage-digest "$LINEAGE" || curl -X POST "$WEBHOOK"
 ```
 
 ### Look up the Sigstore entry by hand
@@ -400,23 +436,15 @@ identity. If the subject does not match the canonical workflow on
 
 ## Step 5: What the Confidential Space Launch Policy and WIF Condition Enforce
 
-Steps 1-4 are *external* verification that anyone can perform. Step 5
-documents the *internal* enforcement: when the toggles below are set
-to `true` in production `terraform.tfvars`, the system itself refuses
-to operate on a non-signed image. Read the production `terraform.tfvars`
-to confirm the toggles are on; they are NOT enforced by default in the
-file as committed (the bootstrap runbook flips them only after a
-freshly attested image is the running production image).
+The replica workflows supply signature discovery metadata. The WIF
+providers enforce the signer pin. Both settings are mandatory. See
+[SUPPLY_CHAIN_BOOTSTRAP.md](SUPPLY_CHAIN_BOOTSTRAP.md) for audit and rotation.
 
-There are two enforcement points, each gated by an independent
-Terraform variable so the bootstrap sequence can land them
-incrementally (see [SUPPLY_CHAIN_BOOTSTRAP.md](SUPPLY_CHAIN_BOOTSTRAP.md)):
+### Launcher signature discovery
 
-### `enforce_signed_image_at_launch`
+Check each VM's launch metadata:
 
-When `true` in `terraform.tfvars`, the Confidential VM metadata sets:
-
-- `tee-signed-image-repos = <var.image_signature_repo>`
+- `tee-signed-image-repos = us-west1-docker.pkg.dev/prod-femled-couple-router/auth-broker/auth-broker-tee`
 
 The Confidential Space launcher (which runs *outside* the workload's
 TEE memory) then discovers Cosign signatures attached to the running
@@ -434,12 +462,10 @@ clause below. An unsigned image will boot, attempt to fetch its
 secrets via WIF, fail because the CEL condition rejects the token,
 and crash on startup; it does not run with stale or missing secrets.
 
-### `enforce_signed_image_in_wif`
+### WIF signature enforcement
 
-When `true`, the WIF `attribute_condition` on
-`google_iam_workload_identity_pool_provider.attestation_verifier`
-(in [terraform/main.tf](terraform/main.tf)) gains an additional clause
-that pins to the exact KMS-key fingerprint:
+Both `attestation_verifier` and `attestation_verifier_ita` in
+[terraform/main.tf](terraform/main.tf) include this condition:
 
 ```cel
 ['ECDSA_P256_SHA256:<expected_image_signer_fingerprint>'].exists(
@@ -471,31 +497,21 @@ by the same workflow on the same image digest.
 
 ### What to verify (Terraform)
 
-- [ ] Production `terraform.tfvars` -- both
-      `enforce_signed_image_at_launch` and
-      `enforce_signed_image_in_wif` are set to `true`.
-      `expected_image_signer_fingerprint` is set to the value printed
+- [ ] `expected_image_signer_fingerprint` is set to the value printed
       by the build-and-attest workflow as `Cosign KMS key fingerprint`
       or computed from the KMS public key with openssl.
-- [ ] [terraform/main.tf](terraform/main.tf) -- the
-      `google_compute_instance.auth_broker.metadata` block injects
-      `tee-signed-image-repos` when the launch toggle is on, and the
-      `google_iam_workload_identity_pool_provider.attestation_verifier`
-      `attribute_condition` interpolates
-      `var.expected_image_signer_fingerprint` (NOT a live data-source
-      lookup, so rotation requires a deliberate Terraform diff).
-- [ ] [terraform/kms.tf](terraform/kms.tf) -- the KMS keyring + key
-      exist, `prevent_destroy = true`, and the only IAM member on the
-      key is the `gh_actions_publisher` SA with role
-      `roles/cloudkms.signerVerifier`. No human members, no
-      project-level binding.
-- [ ] [terraform/supply-chain.tf](terraform/supply-chain.tf) -- the
-      `gh_actions` WIF pool is the *only* identity allowed to push to
-      the `auth-broker` Artifact Registry repo, and its
-      `attribute_condition` pins
-      `assertion.job_workflow_ref == 'FemLed/auth-broker-tee/.github/workflows/build-and-attest.yml@refs/heads/master'`
-      and `assertion.event_name == 'push'`. No other workflow, no PR,
-      no fork can mint a publisher token.
+- [ ] The replica workflows set `tee-signed-image-repos`. Inspect both
+      live WIF providers against [terraform/main.tf](terraform/main.tf)
+      and the approved signer pin.
+- [ ] [terraform/kms.tf](terraform/kms.tf) -- the KMS keyring and key exist,
+      `prevent_destroy = true`, and only the publisher service account
+      holds `roles/cloudkms.signerVerifier` and `roles/cloudkms.viewer`
+      on the key. Check for inherited signing authority.
+- [ ] [terraform/supply-chain.tf](terraform/supply-chain.tf) -- successor
+      builds require `build-and-attest.yml@refs/heads/master` on `push` in
+      `FemLed/auth-broker-tee`. The separately authorized genesis publisher
+      has a different workflow identity and predicate. PRs and replica
+      operations cannot sign successor builds.
 
 ---
 
@@ -508,25 +524,29 @@ attestation token.
 
 The flow:
 
-1. The Confidential Space launcher writes a signed attestation token to
-   `/run/container_launcher/attestation_verifier_claims_token`.
+1. The Confidential Space launcher provides a signed attestation token via
+   `/run/container_launcher/attestation_verifier_claims_token` (GCA) or
+   `/v1/intel/token` on its Unix socket (ITA).
 2. At startup, the broker reads this token and exchanges it with Google's
    Security Token Service (STS) for a federated access token.
-3. The federated access token is used to fetch secrets from Secret Manager.
+3. Digest-specific IAM grants authorize access to named bootstrap secrets,
+   the DNS renewer signer, Vertex AI and Google Public CA.
 
 The WIF provider's attestation policy restricts access to workloads that:
 - Run on `CONFIDENTIAL_SPACE` with a `STABLE` image
-- Have a container image digest matching the expected value
+- Run in the broker project as the expected VM service account
+- Present the required image signature
 
 Each Secret Manager secret has an IAM binding that grants
 `secretAccessor` only to the federated identity matching the expected
-image digest. The operator cannot grant access to a different image.
+image digest. Audit actual IAM for additional grants and inherited permissions.
 
 Successor handoff has one extra operational step: after the predecessor-signed
 successor is active and production traffic serves its governance manifest, run
 `scripts/reconcile-active-tee-iam.mjs` from outside the TEE. The reconciler
-verifies the attested manifest with the existing verifier, checks the expected
-image digest and predecessor lineage pin, and emits Terraform JSON variables
+verifies the attested manifest with the existing verifier, checks image and
+rules digests, both lineage pins, public GTS, custody and signed retirement,
+and emits Terraform JSON variables
 that promote the active digest to `container_image_digest` while removing it
 from `candidate_image_digests`. The TEE never receives Terraform, IAM admin,
 or policy mutation authority; it only publishes the signed evidence Terraform
@@ -543,12 +563,12 @@ secrets the workload reads.
       `/run/container_launcher/attestation_verifier_claims_token`, not
       the metadata server (except for Firestore access which uses the
       VM service account).
-- [ ] `Dockerfile` -- `allow_env_override` lists only non-sensitive
-      config vars (`GCP_PROJECT_ID`, `GCP_PROJECT_NUMBER`,
-      `REDIRECT_URI`, `GOOGLE_SCOPES`,
-      `AUTH_BROKER_ROUTE_FIRESTORE_COLLECTION`). No secret names are listed.
-- [ ] The WIF provider's attestation condition in Terraform matches the
-      expected image digest and requires `CONFIDENTIAL_SPACE` + `STABLE`.
+- [ ] `Dockerfile` -- `allow_env_override` lists only the three replica settings.
+- [ ] IAM grants reference exact WIF image principals. After retirement,
+      `node scripts/audit-tls-iam.mjs --full "$IMAGE"` exits 0. Check the
+      project, legacy account, locked bucket, bootstrap secrets, keys,
+      repository and both jobs. Verify inherited permissions and the
+      definitions of the custom roles separately.
 
 ---
 
@@ -565,7 +585,9 @@ secrets the workload reads.
 - [ ] `allow_cmd_override` launch policy label present in Dockerfile
 - [ ] `allow_env_override` lists only non-sensitive config vars
 - [ ] Secrets accessed via WIF (not env vars or metadata)
-- [ ] WIF attestation condition requires correct image digest + STABLE
+- [ ] WIF requires STABLE and the signer; resource IAM pins the image digest
+- [ ] GTS HTTPS, challenge-bound fingerprint, active lineage and current
+      custodian acknowledgment pass together
 - [ ] Verifier exits 0 against the live TEE (Step 4)
 - [ ] For post-bootstrap monitoring, verifier pins the accepted
       governance lineage digest with `--pinned-governance-lineage-digest`
@@ -620,17 +642,17 @@ User Browser
     |
     | TLS (encrypted end-to-end)
     v
-TCP Passthrough NLB (oauth-tee.femled.ai)
+Reserved IP (oauth-tee.femled.ai)
     |
     | Raw TCP (still encrypted)
     v
 +-------------------------------------+
-|  Confidential Space TEE (AMD SEV)   |
+|  Confidential Space TEE (Intel TDX) |
 |                                     |
 |  +-----------------------------+    |
 |  |  TLS Termination            |    |
-|  |  (cert + key in encrypted   |    |
-|  |   memory from Secret Mgr)   |    |
+|  |  GTS certificate and local  |    |
+|  |  ephemeral key in memory    |    |
 |  +-------------+--------------+     |
 |                v                    |
 |  +-----------------------------+    |

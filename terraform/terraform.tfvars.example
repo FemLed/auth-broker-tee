@@ -2,10 +2,14 @@
 # This file contains NO secrets -- all sensitive values are in GCP Secret Manager.
 
 # Container image digest -- the active TEE's image (workflow-managed VM).
-# Normally reconciled automatically by scripts/reconcile-active-tee-iam.mjs
-# into terraform/active-tee.reconciled.auto.tfvars.json after each
-# successor activation; only set here for first-time bootstrap or recovery.
+# Use scripts/reconcile-active-tee-iam.mjs after public GTS verification and
+# signed retirement. Keep the serving pin until then (GTS_ROLLOUT.md).
 container_image_digest = "sha256:..."
+
+# Pin the existing Cloud Run repair worker separately (see GTS_ROLLOUT.md).
+# The broker publisher also builds a new worker; its deployment is independent.
+enable_repair_worker       = true
+repair_worker_image_digest = "sha256:..."
 
 # Hex SHA-256 fingerprint of the Cosign public key the WIF principal
 # trusts. Copy this from the successful build-and-attest workflow's
@@ -15,16 +19,14 @@ container_image_digest = "sha256:..."
 expected_image_signer_fingerprint = ""
 
 # OPTIONAL: previous fingerprint, set ONLY during a key rotation
-# window (see SUPPLY_CHAIN_BOOTSTRAP.md Step 9). When non-empty, the
+# window (see SUPPLY_CHAIN_BOOTSTRAP.md). When non-empty, the
 # WIF condition accepts EITHER fingerprint. Drop back to "" once
 # every running image has been re-signed with the new key version.
 expected_image_signer_fingerprint_old = ""
 
-# Enforcement toggles -- start at false on first deploy and flip to
-# true per the bootstrap runbook AFTER you've sampled a live attestation
-# token and confirmed the WIF CEL condition matches the actual schema.
-enforce_signed_image_at_launch = false
-enforce_signed_image_in_wif    = false
+# Required for both the serving broker and inactive GTS candidate.
+enforce_signed_image_at_launch = true
+enforce_signed_image_in_wif    = true
 
 # Where Confidential Space should discover Cosign signatures.
 # Must include the image name because Cosign stores signatures as tags

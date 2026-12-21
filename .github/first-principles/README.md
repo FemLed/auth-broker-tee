@@ -9,18 +9,23 @@ The First Principles trust root is instead the Google Confidential Space
 attestation token bound to each canonical adjudication or policy payload. The
 TEE asks the Confidential Space launcher for an attestation token whose
 `eat_nonce` is `sha256:<canonical-payload-hash>`. Verifiers check Google's
-signature, the expected image digest, debug-disabled claims, and the nonce
-binding.
+signature, signed workload identity, audience, nonce binding and lifetime.
+GTS images use `https://oauth-tee.femled.ai/first-principles-adjudication`
+for decisions. This audience is separate from the public policy manifest
+and caller-chosen nonces on `/attestation`.
 
 Bootstrap steps:
 
-1. Deploy only an already-audited `auth-broker-tee` image whose digest is known.
+1. For an established broker, verify a predecessor-signed successor using
+   [GTS_ROLLOUT.md](../../GTS_ROLLOUT.md). A new trust root needs a separate
+   [genesis](../../GENESIS.md) ceremony.
 2. Set the GitHub Actions repository variable
-   `FIRST_PRINCIPLES_TEE_EXPECTED_IMAGE_DIGEST` to that digest.
+   `FIRST_PRINCIPLES_TEE_EXPECTED_IMAGE_DIGEST` to the verified serving digest
+   and `SUCCESSOR_PREDECESSOR_LINEAGE_DIGEST` to its accepted lineage digest.
 3. Set the GitHub Actions repository variable
    `FIRST_PRINCIPLES_EXPECTED_PROMPT_DIGEST` to the digest exported by
    `src/first-principles-review.js`.
-4. In each tenant project, seed both audited digests as the pins-only
+4. **Initial admission only:** in each tenant project, seed both audited digests as the pins-only
    bootstrap variant of the single trust anchor
    `TEE_ACCEPTED_BROKER_TRUST_STATE_JSON` (the former separate
    `TEE_EXPECTED_IMAGE_DIGEST` / `TEE_EXPECTED_FIRST_PRINCIPLES_PROMPT_DIGEST`

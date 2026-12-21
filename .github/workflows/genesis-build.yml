@@ -1,4 +1,4 @@
-## Operator-approved genesis image build (first-class, repeatable).
+## Isolated genesis image build. Forbidden while any serving pin exists.
 ##
 ## Produces a built + signed auth-broker-tee image for a broken-continuity,
 ## self-attested operator genesis when there is NO live active TEE to approve a
@@ -9,7 +9,7 @@
 ## invariant intact -- a logged human approval authorizes the build, not a repo
 ## variable.
 ##
-## The resulting image carries the same artifacts a normal build produces:
+## The resulting image carries genesis-only evidence:
 ##   - a Cloud KMS cosign signature (the launch / WIF enforcement signature,
 ##     with the two Confidential Space annotations), and
 ##   - a keyless Sigstore (Fulcio + Rekor) signature + an in-toto attestation
@@ -67,9 +67,12 @@ jobs:
         env:
           SOURCE_REVISION: ${{ inputs.source_revision }}
           OPERATOR_STATEMENT: ${{ inputs.operator_statement }}
+          SERVING_DIGEST: ${{ vars.FIRST_PRINCIPLES_TEE_EXPECTED_IMAGE_DIGEST }}
+          SERVING_LINEAGE: ${{ vars.SUCCESSOR_PREDECESSOR_LINEAGE_DIGEST }}
         run: |
-          if [[ ! "${SOURCE_REVISION}" =~ ^[a-f0-9]{40}$ ]]; then
-            echo "::error::source_revision must be a 40-char git SHA"; exit 1
+          if [[ -n "${SERVING_DIGEST}" || -n "${SERVING_LINEAGE}" || "${GITHUB_REF}" != refs/heads/master ||
+                ! "${SOURCE_REVISION}" =~ ^[a-f0-9]{40}$ || "${SOURCE_REVISION}" != "${GITHUB_SHA}" ]]; then
+            echo "::error::Require the dispatched master revision and an uninitialized broker"; exit 1
           fi
           if ! echo "${OPERATOR_STATEMENT}" | grep -qiE 'operator-authorized.*re-genesis|operator authorized.*re-genesis'; then
             echo "::error::operator_statement must explicitly contain 'operator-authorized re-genesis'"; exit 1
@@ -130,7 +133,7 @@ jobs:
       - name: Install cosign
         uses: sigstore/cosign-installer@v3
         with:
-          cosign-release: v2.4.1
+          cosign-release: v2.6.6
 
       - name: Cosign keyless sign (Fulcio + Rekor, public chain)
         env:

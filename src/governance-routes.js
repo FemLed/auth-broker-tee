@@ -29,8 +29,10 @@ import {
 import { recordManifestAttestation } from "./governance-monitor.js";
 import { initializeRouteRegistry } from "./route-registry.js";
 import {
+  attestPromotionTarget,
   buildReplicaManifest,
   issueCustodyChallenge,
+  openPromotionCredential,
   promoteToPrimary,
   receiveHeartbeat,
   receiveSyncBundle,
@@ -80,7 +82,16 @@ let replicaPromotionHandler = null;
 export async function handleGovernanceManifest(req, res) {
   if (req.method !== "GET") return textResponse(res, 405, "Method not allowed");
   try {
-    const manifest = await attestGovernanceManifest();
+    const challenge = new URL(req.url, "https://localhost").searchParams.get("tlsChallenge");
+    if (challenge !== null && !consumeCoarseRateLimit(req, res, "tls-readiness")) return;
+    if (challenge !== null && !/^[A-Za-z0-9_-]{43}$/.test(challenge)) {
+      return jsonResponse(res, 400, { error: "Invalid TLS challenge" });
+    }
+    // Bind the server-side end of this exact TLS connection to the attested
+    // image. Only the challenge comes from the caller.
+    const manifest = await attestGovernanceManifest(challenge === null ? null : {
+      challenge, fingerprint: req.socket.getX509Certificate().fingerprint256,
+    });
     recordManifestAttestation({ surface: "governance", status: "success" });
     return jsonResponse(res, 200, manifest);
   } catch (error) {
@@ -116,7 +127,9 @@ export async function handleGovernancePreapproval(req, res) {
 
   try {
     assertPreapprovalProvenanceMatchesAuth(body, authContext);
-    const candidate = await inspectCandidateImageEvidence(body);
+    const candidate = await inspectCandidateImageEvidence({
+      ...body, requireVerifiedImage: true, requireCompleteGovernanceCriticalSource: true,
+    });
     if (candidate.hardCheckResults.status !== "passed") {
       return jsonResponse(res, 422, {
         decision: "REQUEST_CHANGES",
@@ -194,6 +207,14 @@ export function setReplicaPromotionHandler(handler) {
 export async function handleReplicaManifest(req, res) {
   if (req.method !== "GET") return textResponse(res, 405, "Method not allowed");
   if (!consumeCoarseRateLimit(req, res, "replica-manifest")) return;
+  const challenge = new URL(req.url, "http://localhost").searchParams.get("promotionChallenge");
+  if (challenge !== null) {
+    try {
+      return jsonResponse(res, 200, await attestPromotionTarget(challenge));
+    } catch {
+      return jsonResponse(res, 409, { error: "Promotion evidence unavailable" });
+    }
+  }
   return jsonResponse(res, 200, buildReplicaManifest());
 }
 
@@ -266,13 +287,14 @@ export async function handleReplicaPromote(req, res) {
   if (req.method !== "POST") return textResponse(res, 405, "Method not allowed");
   if (!consumeCoarseRateLimit(req, res, "replica-promote")) return;
   try {
-    await verifyGovernanceOidc(req.headers.authorization, {
+    const { envelope } = await readJsonBody(req, MAX_GOVERNANCE_CHALLENGE_BODY_BYTES);
+    await verifyGovernanceOidc(openPromotionCredential(envelope), {
       audience: GOVERNANCE_OIDC_AUDIENCE,
       workflowRefs: REPLICA_FAILOVER_WORKFLOW_REFS,
       allowedEvents: GENESIS_ALLOWED_EVENTS,
     });
-  } catch (error) {
-    return jsonResponse(res, 401, { error: error.message });
+  } catch {
+    return jsonResponse(res, 401, { error: "Invalid promotion credential" });
   }
   let manifest;
   try {
@@ -308,8 +330,9 @@ function isPrivatePeerAddress(address) {
 export async function handleGenesisBootstrap(req, res) {
   if (req.method !== "POST") return textResponse(res, 405, "Method not allowed");
   if (!consumeCoarseRateLimit(req, res, "genesis-bootstrap")) return;
+  let claims;
   try {
-    await verifyGovernanceOidc(req.headers.authorization, {
+    claims = await verifyGovernanceOidc(req.headers.authorization, {
       audience: GOVERNANCE_OIDC_AUDIENCE,
       workflowRefs: GENESIS_WORKFLOW_REFS,
       allowedEvents: GENESIS_ALLOWED_EVENTS,
@@ -324,7 +347,12 @@ export async function handleGenesisBootstrap(req, res) {
     return jsonResponse(res, 400, { error: error.message });
   }
   try {
-    const manifest = await bootstrapGenesisFromAttestedApproval(body);
+    const { request, response, manifestText, configText } = body;
+    if (!claims.sha || request?.headSha !== claims.sha || request.workflowRunId !== String(claims.run_id)
+        || response?.payload?.workflowRunId !== request.workflowRunId || response.payload.eventName !== "workflow_dispatch") {
+      throw new Error("Genesis approval must come from this operator workflow run and revision");
+    }
+    const manifest = await bootstrapGenesisFromAttestedApproval({ request, response, manifestText, configText });
     let routeRegistry = null;
     let routeRegistryError = null;
     try {
